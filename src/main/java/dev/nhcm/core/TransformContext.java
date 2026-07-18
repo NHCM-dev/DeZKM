@@ -1,0 +1,139 @@
+package dev.nhcm.core;
+
+import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.FieldNode;
+import org.objectweb.asm.tree.MethodNode;
+
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+
+public final class TransformContext {
+    private final Path input;
+    private final Path output;
+    private final Options options;
+    private final DeZKMLog log;
+    private final Map<String, JarClass> classes;
+    private final List<JarResource> resources;
+    private final KnownValueStore knownValues = new KnownValueStore();
+    private final Map<String, byte[]> originalClassBytes;
+    private final List<String> notes = new ArrayList<>();
+
+    public TransformContext(Path input,
+                            Path output,
+                            Options options,
+                            DeZKMLog log,
+                            Map<String, JarClass> classes,
+                            List<JarResource> resources,
+                            Map<String, byte[]> originalClassBytes) {
+        this.input = input;
+        this.output = output;
+        this.options = options;
+        this.log = log;
+        this.classes = classes;
+        this.resources = resources;
+        this.originalClassBytes = originalClassBytes;
+    }
+
+    public Path input() {
+        return input;
+    }
+
+    public Path output() {
+        return output;
+    }
+
+    public Options options() {
+        return options;
+    }
+
+    public DeZKMLog log() {
+        return log;
+    }
+
+    public Collection<JarClass> classes() {
+        return classes.values();
+    }
+
+    public Map<String, JarClass> classMap() {
+        return classes;
+    }
+
+    public List<JarResource> resources() {
+        return resources;
+    }
+
+    public KnownValueStore knownValues() {
+        return knownValues;
+    }
+
+    public Map<String, byte[]> originalClassBytes() {
+        return originalClassBytes;
+    }
+
+    public Optional<ClassNode> findClass(String internalName) {
+        JarClass jarClass = classes.get(internalName);
+        return jarClass == null ? Optional.empty() : Optional.of(jarClass.node());
+    }
+
+    public Optional<MethodNode> findMethod(String owner, String name, String desc) {
+        JarClass jarClass = classes.get(owner);
+        if (jarClass == null) {
+            return Optional.empty();
+        }
+        for (MethodNode method : jarClass.node().methods) {
+            if (method.name.equals(name) && method.desc.equals(desc)) {
+                return Optional.of(method);
+            }
+        }
+        return Optional.empty();
+    }
+
+    public boolean isClassExcluded(JarClass jarClass) {
+        return isClassExcluded(jarClass.node());
+    }
+
+    public boolean isClassExcluded(ClassNode owner) {
+        return !options.excludes.isEmpty() && options.excludes.matchesClass(owner);
+    }
+
+    public boolean isClassExcluded(String owner) {
+        return !options.excludes.isEmpty() && options.excludes.matchesClass(owner);
+    }
+
+    public boolean isMethodExcluded(ClassNode owner, MethodNode method) {
+        return !options.excludes.isEmpty()
+                && (options.excludes.matchesClass(owner) || options.excludes.matchesMethod(owner, method));
+    }
+
+    public boolean isMethodExcluded(String owner, String name, String desc) {
+        return !options.excludes.isEmpty()
+                && (options.excludes.matchesClass(owner) || options.excludes.matchesMethod(owner, name, desc));
+    }
+
+    public boolean isFieldExcluded(ClassNode owner, FieldNode field) {
+        return !options.excludes.isEmpty()
+                && (options.excludes.matchesClass(owner) || options.excludes.matchesField(owner, field));
+    }
+
+    public boolean isFieldExcluded(String owner, String name, String desc) {
+        return !options.excludes.isEmpty()
+                && (options.excludes.matchesClass(owner) || options.excludes.matchesField(owner, name, desc));
+    }
+
+    public void note(String note) {
+        notes.add(note);
+    }
+
+    public List<String> notes() {
+        return notes;
+    }
+
+    public static Map<String, JarClass> newClassMap() {
+        return new LinkedHashMap<>();
+    }
+}

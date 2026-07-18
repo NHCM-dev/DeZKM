@@ -1,0 +1,42 @@
+plugins {
+    id 'java'
+}
+
+group = 'DeZKM'
+version = '0.3.0'
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    implementation 'org.ow2.asm:asm:9.7'
+    implementation 'org.ow2.asm:asm-commons:9.7'
+    implementation 'org.ow2.asm:asm-tree:9.7'
+    implementation 'org.ow2.asm:asm-analysis:9.7'
+
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.10.3'
+}
+
+jar {
+    manifest {
+        attributes(
+                'Main-Class': 'dev.nhcm.DeZKM',
+                'Implementation-Title': 'DeZKM',
+                'Implementation-Version': project.version
+        )
+    }
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    from {
+        configurations.runtimeClasspath.collect { it.isDirectory() ? it : zipTree(it) }
+    }
+}
+
+test {
+    useJUnitPlatform()
+}
