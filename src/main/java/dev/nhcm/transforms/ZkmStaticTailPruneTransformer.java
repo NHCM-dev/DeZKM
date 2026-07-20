@@ -93,6 +93,12 @@ public final class ZkmStaticTailPruneTransformer implements Transformer, Opcodes
             AbstractInsnNode arg = AsmHelper.previousReal(prev);
             return arg instanceof LdcInsnNode ldc && ldc.cst instanceof String ? arg : null;
         }
+        if (prev instanceof MethodInsnNode call
+                && call.getOpcode() == INVOKESTATIC
+                && org.objectweb.asm.Type.getArgumentTypes(call.desc).length == 0
+                && org.objectweb.asm.Type.getReturnType(call.desc).getDescriptor().equals(put.desc)) {
+            return prev;
+        }
         if (prev instanceof MethodInsnNode init
                 && init.getOpcode() == INVOKESPECIAL
                 && init.name.equals("<init>")) {
