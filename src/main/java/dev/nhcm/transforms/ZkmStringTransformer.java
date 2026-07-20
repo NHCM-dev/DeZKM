@@ -29,16 +29,18 @@ public final class ZkmStringTransformer implements Transformer, Opcodes {
         int inlinePools = extractInlineXorPools(context);
         int desPools = extractDesPools(context);
         int inlineLongPools = extractInlineLongPools(context);
+        int localLongPools = replaceInlineLocalLongPools(context);
         int localStores = replaceLocalPoolFieldStores(context);
         int arrayLoadsFirst = replaceKnownArrayLoads(context);
         int invocations = replaceConstantStringInvocations(context);
         int arrayLoadsSecond = replaceKnownArrayLoads(context);
-        int changes = interpreted + inlinePools + desPools + inlineLongPools + localStores + arrayLoadsFirst + invocations + arrayLoadsSecond;
+        int changes = interpreted + inlinePools + desPools + inlineLongPools + localLongPools + localStores + arrayLoadsFirst + invocations + arrayLoadsSecond;
         if (context.options().debug && changes > 0) {
             context.log().debug("zkm-strings breakdown: static=" + interpreted
                     + ", xorPools=" + inlinePools
                     + ", desPools=" + desPools
                     + ", inlineLongPools=" + inlineLongPools
+                    + ", localLongPools=" + localLongPools
                     + ", localStores=" + localStores
                     + ", arrayLoads=" + (arrayLoadsFirst + arrayLoadsSecond)
                     + ", calls=" + invocations);
@@ -99,6 +101,79 @@ public final class ZkmStringTransformer implements Transformer, Opcodes {
                 } catch (Throwable ignored) {
                 }
             }
+        }
+        return changes;
+    }
+
+    private int replaceInlineLocalLongPools(TransformContext context) {
+        int changes = 0;
+        for (JarClass jarClass : context.classes()) {
+            if (context.isClassExcluded(jarClass)) {
+                continue;
+            }
+            MethodNode clinit = findClinit(jarClass);
+            if (clinit == null || context.isMethodExcluded(jarClass.node(), clinit)) {
+                continue;
+            }
+            List<AbstractInsnNode> insns = AsmHelper.realInstructions(clinit);
+            for (int i = 1; i + 1 < insns.size(); i++) {
+                if (!(insns.get(i) instanceof IntInsnNode newArray)
+                        || newArray.getOpcode() != NEWARRAY
+                        || newArray.operand != T_LONG
+                        || !(insns.get(i + 1) instanceof VarInsnNode store)
+                        || store.getOpcode() != ASTORE) {
+                    continue;
+                }
+                Optional<Integer> sizeValue = AsmHelper.intValue(insns.get(i - 1));
+                if (sizeValue.isEmpty() || sizeValue.get() <= 0) {
+                    continue;
+                }
+                int size = sizeValue.get();
+                int end = Math.min(insns.size(), i + 2_400);
+                if (hasMethodBetween(insns, i, end, "javax/crypto/Cipher", "doFinal", "([B)[B")) {
+                    continue;
+                }
+                Long xorKey = findPreviousStoredLongConstant(insns, i);
+                if (xorKey == null) {
+                    xorKey = 0L;
+                }
+                String encrypted = collectInlineLongPoolSegments(insns, i + 2, end, size);
+                if (encrypted.length() < size * 8) {
+                    continue;
+                }
+                try {
+                    long[] values = new long[size];
+                    for (int index = 0; index < size; index++) {
+                        byte[] bytes = ZkmAlgorithms.isoBytes(encrypted.substring(index * 8, index * 8 + 8));
+                        values[index] = ZkmAlgorithms.bytesToLong(bytes, 0) ^ xorKey;
+                    }
+                    changes += replaceLocalLongArrayLoads(clinit, store.var, values);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return changes;
+    }
+
+    private static int replaceLocalLongArrayLoads(MethodNode method, int local, long[] values) {
+        int changes = 0;
+        for (AbstractInsnNode insn : method.instructions.toArray()) {
+            if (!(insn instanceof VarInsnNode load) || load.getOpcode() != ALOAD || load.var != local) {
+                continue;
+            }
+            AbstractInsnNode indexInsn = AsmHelper.nextReal(load);
+            AbstractInsnNode arrayLoad = AsmHelper.nextReal(indexInsn);
+            Optional<Integer> index = AsmHelper.intValue(indexInsn);
+            if (index.isEmpty()
+                    || index.get() < 0
+                    || index.get() >= values.length
+                    || arrayLoad == null
+                    || arrayLoad.getOpcode() != LALOAD) {
+                continue;
+            }
+            method.instructions.insertBefore(load, AsmHelper.pushConstant(values[index.get()]));
+            AsmHelper.removeInclusive(method.instructions, load, arrayLoad);
+            changes++;
         }
         return changes;
     }
@@ -187,6 +262,8 @@ public final class ZkmStringTransformer implements Transformer, Opcodes {
                 continue;
             }
 
+            changes += replaceLocalStringPoolLoads(clinit, pool);
+
             for (int i = 0; i < insns.size(); i++) {
                 if (insns.get(i).getOpcode() != AALOAD) {
                     continue;
@@ -209,6 +286,59 @@ public final class ZkmStringTransformer implements Transformer, Opcodes {
             }
         }
         return changes;
+    }
+
+    private static int replaceLocalStringPoolLoads(MethodNode method, List<String> pool) {
+        int changes = 0;
+        if (pool.isEmpty()) {
+            return 0;
+        }
+        List<Integer> locals = findStringPoolLocals(method, pool.size());
+        if (locals.isEmpty()) {
+            return 0;
+        }
+        for (int local : locals) {
+            for (AbstractInsnNode insn : method.instructions.toArray()) {
+                if (!(insn instanceof VarInsnNode load) || load.getOpcode() != ALOAD || load.var != local) {
+                    continue;
+                }
+                AbstractInsnNode indexInsn = AsmHelper.nextReal(load);
+                AbstractInsnNode arrayLoad = AsmHelper.nextReal(indexInsn);
+                Optional<Integer> index = AsmHelper.intValue(indexInsn);
+                if (index.isEmpty()
+                        || index.get() < 0
+                        || index.get() >= pool.size()
+                        || arrayLoad == null
+                        || arrayLoad.getOpcode() != AALOAD) {
+                    continue;
+                }
+                method.instructions.insertBefore(load, new LdcInsnNode(pool.get(index.get())));
+                AsmHelper.removeInclusive(method.instructions, load, arrayLoad);
+                changes++;
+            }
+        }
+        return changes;
+    }
+
+    private static List<Integer> findStringPoolLocals(MethodNode method, int size) {
+        List<Integer> locals = new ArrayList<>();
+        for (AbstractInsnNode insn : method.instructions.toArray()) {
+            if (!(insn instanceof TypeInsnNode array)
+                    || array.getOpcode() != ANEWARRAY
+                    || !array.desc.equals("java/lang/String")) {
+                continue;
+            }
+            Optional<Integer> arraySize = AsmHelper.intValue(AsmHelper.previousReal(array));
+            AbstractInsnNode storeInsn = AsmHelper.nextReal(array);
+            if (arraySize.isPresent()
+                    && arraySize.get() == size
+                    && storeInsn instanceof VarInsnNode store
+                    && store.getOpcode() == ASTORE
+                    && !locals.contains(store.var)) {
+                locals.add(store.var);
+            }
+        }
+        return locals;
     }
 
     private int extractDesPools(TransformContext context) {

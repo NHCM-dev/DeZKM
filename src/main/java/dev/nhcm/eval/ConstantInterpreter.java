@@ -50,6 +50,10 @@ public final class ConstantInterpreter implements Opcodes {
         return execute(owner, method, args, false);
     }
 
+    private Result executeMethod(ClassNode owner, MethodNode method, Object[] args, boolean allowStaticWrites) {
+        return execute(owner, method, args, allowStaticWrites);
+    }
+
     private Result execute(ClassNode owner, MethodNode method, Object[] args, boolean allowStaticWrites) {
         State state = new State(owner, method, allowStaticWrites);
         int local = ((method.access & ACC_STATIC) == 0) ? 1 : 0;
@@ -400,7 +404,7 @@ public final class ConstantInterpreter implements Opcodes {
         if (method.getOpcode() == INVOKESTATIC && method.owner.equals(owner.name)) {
             Optional<MethodNode> target = context.findMethod(method.owner, method.name, method.desc);
             if (target.isPresent() && target.get().instructions.size() < 500) {
-                Result result = executeMethod(owner, target.get(), args);
+                Result result = executeMethod(owner, target.get(), args, state.allowStaticWrites);
                 if (result.completed && (Type.getReturnType(method.desc).getSort() == Type.VOID || result.returnValue != null)) {
                     return result.returnValue;
                 }

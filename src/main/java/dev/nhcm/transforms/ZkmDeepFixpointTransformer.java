@@ -62,14 +62,18 @@ public final class ZkmDeepFixpointTransformer implements Transformer {
         List<Transformer> transformers = new ArrayList<>();
         transformers.add(new StaticFieldInlinerTransformer());
         transformers.add(new ZkmKnownArrayInlineTransformer());
+        transformers.add(new ZkmAccessorCleanupTransformer());
         transformers.add(new ZkmInlineFixpointTransformer(8));
         if (decryptStrings) {
             transformers.add(new ZkmStringTransformer());
+            transformers.add(new ZkmStaticTailPruneTransformer());
             transformers.add(new ZkmKnownArrayInlineTransformer());
+            transformers.add(new ZkmAccessorCleanupTransformer());
         }
         if (decryptNumbers) {
             transformers.add(new ZkmNumberTransformer());
             transformers.add(new ZkmKnownArrayInlineTransformer());
+            transformers.add(new ZkmAccessorCleanupTransformer());
             transformers.add(new ZkmInlineFixpointTransformer(4));
         }
         if (cleanFlow) {
@@ -81,6 +85,8 @@ public final class ZkmDeepFixpointTransformer implements Transformer {
             transformers.add(new ZkmInlineFixpointTransformer(4));
         }
         transformers.add(new StaticInitializerRebuildTransformer());
+        transformers.add(new ZkmStaticTailPruneTransformer());
+        transformers.add(new StaticConstantPromoteTransformer());
         if (cleanFlow) {
             transformers.add(new ZkmExceptionTrapCleanupTransformer());
         }

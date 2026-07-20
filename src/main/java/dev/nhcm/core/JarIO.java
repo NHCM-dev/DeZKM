@@ -99,25 +99,30 @@ public final class JarIO {
             }
 
             for (JarClass jarClass : context.classes()) {
-                String entryName = jarClass.node().name + ".class";
+                String entryName = jarClass.entryName();
                 if (!written.add(entryName)) {
                     continue;
                 }
 
                 byte[] classBytes;
-                try {
-                    SafeClassWriter writer = new SafeClassWriter(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS, hierarchy);
-                    jarClass.node().accept(writer);
-                    classBytes = writer.toByteArray();
-                } catch (Throwable throwable) {
-                    SafeClassWriter writer = new SafeClassWriter(ClassWriter.COMPUTE_MAXS, hierarchy);
-                    jarClass.node().accept(writer);
-                    classBytes = writer.toByteArray();
-                    frameFallbacks++;
-                    context.note("Frame recompute failed for " + jarClass.node().name
-                            + "; wrote maxs-only class for decompiler compatibility: " + throwable.getClass().getSimpleName());
-                    context.log().debug("Frame recompute failed for " + jarClass.node().name + ": "
-                            + throwable.getClass().getSimpleName() + " " + safeMessage(throwable));
+                byte[] originalBytes = context.originalClassBytes().get(jarClass.node().name);
+                if (context.isClassExcluded(jarClass) && originalBytes != null) {
+                    classBytes = originalBytes;
+                } else {
+                    try {
+                        SafeClassWriter writer = new SafeClassWriter(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS, hierarchy);
+                        jarClass.node().accept(writer);
+                        classBytes = writer.toByteArray();
+                    } catch (Throwable throwable) {
+                        SafeClassWriter writer = new SafeClassWriter(ClassWriter.COMPUTE_MAXS, hierarchy);
+                        jarClass.node().accept(writer);
+                        classBytes = writer.toByteArray();
+                        frameFallbacks++;
+                        context.note("Frame recompute failed for " + jarClass.node().name
+                                + "; wrote maxs-only class for decompiler compatibility: " + throwable.getClass().getSimpleName());
+                        context.log().debug("Frame recompute failed for " + jarClass.node().name + ": "
+                                + throwable.getClass().getSimpleName() + " " + safeMessage(throwable));
+                    }
                 }
                 JarEntry entry = new JarEntry(entryName);
                 out.putNextEntry(entry);

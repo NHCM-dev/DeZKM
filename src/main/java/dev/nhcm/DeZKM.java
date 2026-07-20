@@ -8,8 +8,10 @@ import dev.nhcm.core.TransformContext;
 import dev.nhcm.transforms.DeadZkmArtifactTransformer;
 import dev.nhcm.transforms.InvokeDynamicReferenceTransformer;
 import dev.nhcm.transforms.PeepholeCleanupTransformer;
+import dev.nhcm.transforms.StaticConstantPromoteTransformer;
 import dev.nhcm.transforms.StaticFieldInlinerTransformer;
 import dev.nhcm.transforms.StaticInitializerRebuildTransformer;
+import dev.nhcm.transforms.ZkmAccessorCleanupTransformer;
 import dev.nhcm.transforms.ZkmDeepFixpointTransformer;
 import dev.nhcm.transforms.ZkmExceptionTrapCleanupTransformer;
 import dev.nhcm.transforms.ZkmFlowTransformer;
@@ -17,6 +19,7 @@ import dev.nhcm.transforms.ZkmKnownArrayInlineTransformer;
 import dev.nhcm.transforms.ZkmInlineFixpointTransformer;
 import dev.nhcm.transforms.ZkmLongMpcTransformer;
 import dev.nhcm.transforms.ZkmNumberTransformer;
+import dev.nhcm.transforms.ZkmStaticTailPruneTransformer;
 import dev.nhcm.transforms.ZkmStringTransformer;
 import dev.nhcm.util.ConsoleStyle;
 
@@ -122,12 +125,17 @@ public class DeZKM
                 .add(new ZkmLongMpcTransformer())
                 .add(new StaticFieldInlinerTransformer())
                 .add(new ZkmKnownArrayInlineTransformer())
+                .add(new ZkmAccessorCleanupTransformer())
                 .add(new ZkmInlineFixpointTransformer())
                 .add(options.decryptStrings ? new ZkmStringTransformer() : null)
+                .add(options.decryptStrings ? new ZkmStaticTailPruneTransformer() : null)
                 .add(new ZkmKnownArrayInlineTransformer())
+                .add(new ZkmAccessorCleanupTransformer())
                 .add(new StaticFieldInlinerTransformer())
                 .add(new ZkmInlineFixpointTransformer(5))
                 .add(new StaticInitializerRebuildTransformer())
+                .add(new ZkmStaticTailPruneTransformer())
+                .add(new StaticConstantPromoteTransformer())
                 .add(new PeepholeCleanupTransformer())
                 .add(options.decryptNumbers ? new ZkmNumberTransformer() : null)
                 .add(new ZkmKnownArrayInlineTransformer())
@@ -139,14 +147,19 @@ public class DeZKM
                 .add(options.analyzeInvokeDynamic ? new InvokeDynamicReferenceTransformer() : null)
                 .add(new ZkmInlineFixpointTransformer(3))
                 .add(new StaticInitializerRebuildTransformer())
+                .add(new StaticConstantPromoteTransformer())
                 .add(new DeadZkmArtifactTransformer())
                 .add(new PeepholeCleanupTransformer())
                 .add(new ZkmInlineFixpointTransformer(4))
                 .add(options.decryptStrings ? new ZkmStringTransformer() : null)
+                .add(options.decryptStrings ? new ZkmStaticTailPruneTransformer() : null)
                 .add(new ZkmKnownArrayInlineTransformer())
+                .add(new ZkmAccessorCleanupTransformer())
                 .add(new StaticFieldInlinerTransformer())
                 .add(new ZkmInlineFixpointTransformer(2))
                 .add(new StaticInitializerRebuildTransformer())
+                .add(new ZkmStaticTailPruneTransformer())
+                .add(new StaticConstantPromoteTransformer())
                 .add(options.cleanFlow ? new ZkmExceptionTrapCleanupTransformer() : null)
                 .add(new DeadZkmArtifactTransformer())
                 .add(new PeepholeCleanupTransformer())
