@@ -3,6 +3,7 @@ package dev.nhcm.core;
 import dev.nhcm.util.SafeClassWriter;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.ClassNode;
 
 import java.io.ByteArrayOutputStream;
@@ -80,7 +81,8 @@ public final class JarIO {
         context.log().info("Writing jar: " + context.output().toAbsolutePath());
         int resourceCount = 0;
         int classCount = 0;
-        int frameFallbacks = 0;
+        int restoredClasses = 0;
+        int legacyMaxsClasses = 0;
         Set<String> written = new HashSet<>();
         try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(tempOutput))) {
             for (JarResource resource : context.resources()) {
@@ -106,7 +108,8 @@ public final class JarIO {
 
                 byte[] classBytes;
                 byte[] originalBytes = context.originalClassBytes().get(jarClass.node().name);
-                if (context.isClassExcluded(jarClass) && originalBytes != null) {
+                if ((context.isClassExcluded(jarClass) || context.isSafetyRestored(jarClass.node().name))
+                        && originalBytes != null) {
                     classBytes = originalBytes;
                 } else {
                     try {
@@ -114,14 +117,26 @@ public final class JarIO {
                         jarClass.node().accept(writer);
                         classBytes = writer.toByteArray();
                     } catch (Throwable throwable) {
-                        SafeClassWriter writer = new SafeClassWriter(ClassWriter.COMPUTE_MAXS, hierarchy);
-                        jarClass.node().accept(writer);
-                        classBytes = writer.toByteArray();
-                        frameFallbacks++;
+                        if (jarClass.node().version <= Opcodes.V1_6 && isLegacySubroutineFailure(throwable)) {
+                            SafeClassWriter writer = new SafeClassWriter(ClassWriter.COMPUTE_MAXS, hierarchy);
+                            jarClass.node().accept(writer);
+                            classBytes = writer.toByteArray();
+                            legacyMaxsClasses++;
+                            context.log().debug("Used legacy maxs writer for " + jarClass.node().name
+                                    + " because the class contains JSR/RET bytecode");
+                        } else {
+                        if (originalBytes == null) {
+                            throw new IOException("Frame recompute failed for " + jarClass.node().name
+                                    + " and no original class is available", throwable);
+                        }
+                        classBytes = originalBytes;
+                        restoredClasses++;
                         context.note("Frame recompute failed for " + jarClass.node().name
-                                + "; wrote maxs-only class for decompiler compatibility: " + throwable.getClass().getSimpleName());
+                                + "; restored the original class instead of writing unsafe frames: "
+                                + throwable.getClass().getSimpleName());
                         context.log().debug("Frame recompute failed for " + jarClass.node().name + ": "
                                 + throwable.getClass().getSimpleName() + " " + safeMessage(throwable));
+                        }
                     }
                 }
                 JarEntry entry = new JarEntry(entryName);
@@ -141,7 +156,8 @@ public final class JarIO {
             throw exception;
         }
         context.log().info("Wrote jar entries: " + classCount + " classes, " + resourceCount
-                + " resources, " + frameFallbacks + " frame fallbacks");
+                + " resources, " + legacyMaxsClasses + " legacy maxs writes, "
+                + restoredClasses + " safety restores");
     }
 
     private static Path temporaryOutput(Path output) {
@@ -162,6 +178,11 @@ public final class JarIO {
 
     private static String safeMessage(Throwable throwable) {
         return throwable.getMessage() == null ? "no message" : throwable.getMessage();
+    }
+
+    private static boolean isLegacySubroutineFailure(Throwable throwable) {
+        String message = throwable.getMessage();
+        return message != null && message.contains("JSR/RET");
     }
 
     private static byte[] readAll(InputStream in) throws IOException {

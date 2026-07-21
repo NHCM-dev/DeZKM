@@ -1,11 +1,13 @@
 package dev.nhcm;
 
+import dev.nhcm.analysis.DeobfuscationAudit;
 import dev.nhcm.core.DeZKMLog;
 import dev.nhcm.core.JarIO;
 import dev.nhcm.core.Options;
 import dev.nhcm.core.Pipeline;
 import dev.nhcm.core.TransformContext;
 import dev.nhcm.transforms.DeadZkmArtifactTransformer;
+import dev.nhcm.transforms.FinalValidationTransformer;
 import dev.nhcm.transforms.InvokeDynamicReferenceTransformer;
 import dev.nhcm.transforms.PeepholeCleanupTransformer;
 import dev.nhcm.transforms.StaticConstantPromoteTransformer;
@@ -18,8 +20,10 @@ import dev.nhcm.transforms.ZkmFlowTransformer;
 import dev.nhcm.transforms.ZkmKnownArrayInlineTransformer;
 import dev.nhcm.transforms.ZkmInlineFixpointTransformer;
 import dev.nhcm.transforms.ZkmLongMpcTransformer;
+import dev.nhcm.transforms.ZkmMetadataRepairTransformer;
 import dev.nhcm.transforms.ZkmNumberTransformer;
 import dev.nhcm.transforms.ZkmStaticTailPruneTransformer;
+import dev.nhcm.transforms.ZkmStaticScalarTailTransformer;
 import dev.nhcm.transforms.ZkmStringTransformer;
 import dev.nhcm.util.ConsoleStyle;
 
@@ -31,7 +35,7 @@ import java.util.List;
 
 public class DeZKM
 {
-    public static final String VERSION = "0.4.0";
+    public static final String VERSION = "0.5.0";
 
     public static void main(String[] args)
     {
@@ -91,10 +95,24 @@ public class DeZKM
             long started = System.nanoTime();
             TransformContext context = JarIO.read(input, output, options, log);
             log.info("Loaded classes: " + context.classes().size() + ", resources: " + context.resources().size());
+            DeobfuscationAudit.Snapshot beforeAudit = DeobfuscationAudit.capture(context);
+            log.info("Audit before: " + beforeAudit.summary());
 
             Pipeline pipeline = createPipeline(options);
             List<Pipeline.Result> results = pipeline.run(context);
             printResults(results, log);
+
+            DeobfuscationAudit.Snapshot afterAudit = DeobfuscationAudit.capture(context);
+            log.info("Audit after : " + afterAudit.summary());
+            if (options.verbose) {
+                List<String> residuals = DeobfuscationAudit.topResidualClasses(context, 20);
+                if (!residuals.isEmpty()) {
+                    log.info("Top residual classes:");
+                    for (String residual : residuals) {
+                        log.info("  - " + residual);
+                    }
+                }
+            }
 
             JarIO.write(context);
             printNotes(context, log);
@@ -138,6 +156,7 @@ public class DeZKM
                 .add(new StaticConstantPromoteTransformer())
                 .add(new PeepholeCleanupTransformer())
                 .add(options.decryptNumbers ? new ZkmNumberTransformer() : null)
+                .add(options.decryptNumbers ? new ZkmStaticScalarTailTransformer() : null)
                 .add(new ZkmKnownArrayInlineTransformer())
                 .add(options.decryptNumbers ? new ZkmInlineFixpointTransformer(4) : null)
                 .add(new StaticFieldInlinerTransformer())
@@ -167,7 +186,9 @@ public class DeZKM
                         options.decryptStrings,
                         options.decryptNumbers,
                         options.cleanFlow,
-                        options.analyzeInvokeDynamic));
+                        options.analyzeInvokeDynamic))
+                .add(new ZkmMetadataRepairTransformer())
+                .add(new FinalValidationTransformer());
     }
 
     private static void validatePaths(Path input, Path output) throws IOException {
@@ -333,11 +354,11 @@ public class DeZKM
         System.out.println("  java -jar DeZKM-" + VERSION + ".jar <input.jar> [output.jar] [options]");
         System.out.println();
         System.out.println(ConsoleStyle.strong("Core options:"));
-        System.out.println("  --no-execute          Do not execute isolated ZKM long decrypter classes");
+        System.out.println("  --no-execute          Do not load/execute original classes for long MPC decryption");
         System.out.println("  --no-flow             Skip ZKM flow cleanup");
         System.out.println("  --no-strings          Skip string decryption");
         System.out.println("  --no-numbers          Skip primitive/number decryption");
-        System.out.println("  --no-indy             Skip invokedynamic reference report");
+        System.out.println("  --no-indy             Skip ZKM invokedynamic reference decryption");
         System.out.println();
         System.out.println(ConsoleStyle.strong("Safety and diagnostics:"));
         System.out.println("  --exclude <rule>      Skip matching classes/methods/fields; repeatable");

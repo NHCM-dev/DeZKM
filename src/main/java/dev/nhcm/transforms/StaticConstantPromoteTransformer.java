@@ -46,17 +46,33 @@ public final class StaticConstantPromoteTransformer implements Transformer, Opco
                 }
                 AbstractInsnNode constantInsn = AsmHelper.previousReal(put);
                 Optional<Object> constant = AsmHelper.constantValue(constantInsn);
-                if (constant.isEmpty() || !constantValueCompatible(put.desc, constant.get())) {
+                if (hasReadBefore(clinit, put, field)
+                        || constant.isEmpty()
+                        || !constantValueCompatible(put.desc, constant.get())) {
                     continue;
                 }
                 field.value = normalizeForField(put.desc, constant.get());
-                field.access |= ACC_FINAL;
                 AsmHelper.removeInclusive(clinit.instructions, constantInsn, put);
                 changes++;
             }
             changes += removeEmptyClinit(jarClass, clinit);
         }
         return changes;
+    }
+
+    private static boolean hasReadBefore(MethodNode clinit, FieldInsnNode put, FieldNode field) {
+        for (AbstractInsnNode instruction = clinit.instructions.getFirst();
+             instruction != null && instruction != put;
+             instruction = instruction.getNext()) {
+            if (instruction instanceof FieldInsnNode read
+                    && read.getOpcode() == GETSTATIC
+                    && read.owner.equals(put.owner)
+                    && read.name.equals(field.name)
+                    && read.desc.equals(field.desc)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean canHaveConstantValue(FieldNode field) {

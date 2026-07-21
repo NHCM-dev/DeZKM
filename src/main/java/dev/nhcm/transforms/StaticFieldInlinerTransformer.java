@@ -1,5 +1,6 @@
 package dev.nhcm.transforms;
 
+import dev.nhcm.analysis.ReferenceCounter;
 import dev.nhcm.core.JarClass;
 import dev.nhcm.core.TransformContext;
 import dev.nhcm.core.Transformer;
@@ -7,6 +8,7 @@ import dev.nhcm.util.AsmHelper;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.FieldInsnNode;
+import org.objectweb.asm.tree.FieldNode;
 import org.objectweb.asm.tree.InsnList;
 import org.objectweb.asm.tree.MethodNode;
 
@@ -20,6 +22,7 @@ public final class StaticFieldInlinerTransformer implements Transformer, Opcodes
 
     @Override
     public int transform(TransformContext context) {
+        ReferenceCounter.Usage usage = ReferenceCounter.scan(context);
         int changes = 0;
         for (JarClass jarClass : context.classes()) {
             if (context.isClassExcluded(jarClass)) {
@@ -36,6 +39,9 @@ public final class StaticFieldInlinerTransformer implements Transformer, Opcodes
                     if (context.isFieldExcluded(field.owner, field.name, field.desc)) {
                         continue;
                     }
+                    if (!safeConstantField(context, usage, field)) {
+                        continue;
+                    }
                     Optional<Object> known = context.knownValues().getStatic(field.owner, field.name, field.desc);
                     if (known.isEmpty() || !canInline(known.get())) {
                         continue;
@@ -49,6 +55,22 @@ public final class StaticFieldInlinerTransformer implements Transformer, Opcodes
             }
         }
         return changes;
+    }
+
+    private static boolean safeConstantField(TransformContext context,
+                                             ReferenceCounter.Usage usage,
+                                             FieldInsnNode reference) {
+        if (usage.fieldWrites(reference.owner, reference.name, reference.desc) > 1) {
+            return false;
+        }
+        return context.findClass(reference.owner).map(owner -> {
+            for (FieldNode field : owner.fields) {
+                if (field.name.equals(reference.name) && field.desc.equals(reference.desc)) {
+                    return (field.access & ACC_PRIVATE) != 0 && (field.access & ACC_STATIC) != 0;
+                }
+            }
+            return false;
+        }).orElse(false);
     }
 
     private static boolean canInline(Object value) {

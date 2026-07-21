@@ -11,13 +11,13 @@ Zelix KlassMaster deobfuscation playground focused on ZKM 21+ style jars.
 The runnable fat jar is written to:
 
 ```text
-build/libs/DeZKM-0.3.0.jar
+build/libs/DeZKM-0.5.0.jar
 ```
 
 ## Usage
 
 ```powershell
-java -jar build\libs\DeZKM-0.3.0.jar input.jar output.jar --verbose
+java -jar build\libs\DeZKM-0.5.0.jar input.jar output.jar --verbose
 ```
 
 If `output.jar` is omitted, DeZKM writes `<input>-dezkm.jar` next to the input jar.
@@ -26,11 +26,11 @@ Output jars are first written to a temporary file and replace the target only af
 Options:
 
 ```text
---no-execute   Do not execute isolated ZKM long decrypter classes
+--no-execute   Do not load/execute original classes for ZKM long MPC decryption
 --no-flow      Skip ZKM flow cleanup
 --no-strings   Skip string decryption
 --no-numbers   Skip extra number simplification passes
---no-indy      Skip invokedynamic reference report
+--no-indy      Skip ZKM invokedynamic reference decryption
 --verbose      Print extra diagnostics where available
 --debug        Print debug logs and stack traces
 --quiet        Print only warnings and errors to console
@@ -54,17 +54,25 @@ Options:
 - `local-constant-inline`: tracks primitive locals through common ZKM stack patterns, `dup`/`dup2`, branches, monitor blocks, and static-field constants.
 - `constant-folder`: folds primitive constant arithmetic such as xor, shifts, casts, comparisons, negation, and simple long/int/float/double expressions.
 - `zkm-method-params`: detects primitive ZKM key parameters whose observed callsites are stable constants, including interface dispatch into implementors, then inlines only reads before the parameter slot is overwritten.
-- `zkm-strings`: restores inline XOR string pools, DES-backed ZKM string pools, local string-array static field stores, and constant string decryptor calls.
-- `zkm-numbers`: evaluates constant primitive decryptor invocations through the restricted interpreter.
+- `zkm-strings`: restores inline XOR and DES string pools, legacy JSR XOR literals, partial enum-name pools with corroborating field mappings, local string-array stores, and constant decryptor calls.
+- `zkm-numbers`: evaluates constant primitive decryptor invocations through the restricted interpreter, including booleans and all JVM primitive types.
+- `zkm-static-scalar-tail`: decodes the legacy ZKM static long state machine when its complete control-flow template and repeated key are proven.
 - `zkm-flow`: removes common ZKM long-compare and fake local-variable jump flow noise, based on the public zkm-flow write-up pattern family.
 - `zkm-trap-cleanup`: removes useless ZKM exception trap try/catch blocks and unreachable handler islands.
 - `zkm-invokedynamic`: reconstructs ZKM owner-local invokedynamic reference tables and replaces resolvable field/method reference callsites with direct bytecode instructions.
 - `static-init-rebuild`: replaces fully resolved static decryptor initializers with direct constant field assignments.
+- `zkm-static-tail-prune`: removes proven dead decrypt-pool prefixes while preserving real factories, fluent builders, enum construction, loop-filled arrays, and simple setter state.
+- `zkm-metadata-repair`: restores enum constant/value-field flags, LambdaMetafactory helper flags, bridge flags, enum signatures, and bridge-proven generic interface arguments.
 - `dead-zkm-artifacts`: removes now-unreferenced private static helper methods/fields and dead stores left behind by successful inlining.
 - `peephole-cleanup`: removes small stack and branch leftovers that confuse decompilers.
+- `bytecode-validation`: validates every transformed class at the end and restores its original bytes if the result is invalid. Aggressive static-tail edits also validate and roll back transactionally per class.
 
 ## Notes
 
-The interpreter is intentionally restricted: it evaluates string/array/primitive bytecode and selected JDK/crypto/string APIs, but it does not freely run arbitrary target code. Long MPC decrypters are loaded in an isolated class loader because ZKM's long scheme is stateful and otherwise painful to reproduce exactly.
+The interpreter is intentionally restricted: it evaluates string/array/primitive bytecode and selected JDK/crypto/string APIs, but it does not freely run arbitrary target code. By default, the long MPC pass may load original classes in an isolated class loader because that ZKM scheme is stateful. A class loader is not a security sandbox; use `--no-execute` for untrusted jars. Static interpreter-based decryption still runs with that option.
+
+DeZKM does not guess values initialized by native code or genuinely runtime-derived keys. Those residuals are reported in the audit instead. JVM `ConstantValue` attributes support scalar primitives and strings only; object and array field initializers remain in a compact `<clinit>`, though decompilers such as CFR can render them at the field declaration.
+
+The audit classifies invokedynamic callsites as LambdaMetafactory, StringConcatFactory, owner-local ZKM references, or other sites. Standard lambdas are preserved as lambdas; only their stripped compiler metadata is repaired.
 
 Some `methodParameterChanges=random` invokedynamic sites can remain dynamic when the key is genuinely runtime-derived, for example event payload dispatch or lambda state that never appears as a stable primitive constant in the jar.

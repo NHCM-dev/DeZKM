@@ -1,5 +1,6 @@
 package dev.nhcm.transforms;
 
+import dev.nhcm.analysis.ReferenceCounter;
 import dev.nhcm.core.JarClass;
 import dev.nhcm.core.TransformContext;
 import dev.nhcm.core.Transformer;
@@ -7,13 +8,16 @@ import dev.nhcm.util.AsmHelper;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.FieldInsnNode;
+import org.objectweb.asm.tree.FieldNode;
 import org.objectweb.asm.tree.InsnList;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 public final class ZkmKnownArrayInlineTransformer implements Transformer, Opcodes {
     @Override
@@ -28,6 +32,7 @@ public final class ZkmKnownArrayInlineTransformer implements Transformer, Opcode
         int passes = 0;
         do {
             passChanges = 0;
+            ReferenceCounter.Usage usage = ReferenceCounter.scan(context);
             for (JarClass jarClass : context.classes()) {
                 if (context.isClassExcluded(jarClass)) {
                     continue;
@@ -36,8 +41,8 @@ public final class ZkmKnownArrayInlineTransformer implements Transformer, Opcode
                     if (context.isMethodExcluded(jarClass.node(), method)) {
                         continue;
                     }
-                    passChanges += replaceDirectStaticArrayLoads(context, method);
-                    passChanges += replaceLocalStaticArrayLoads(context, method);
+                    passChanges += replaceDirectStaticArrayLoads(context, usage, method);
+                    passChanges += replaceLocalStaticArrayLoads(context, usage, jarClass.node().name, method);
                     passChanges += removeDeadStaticArrayLocalStores(context, method);
                 }
             }
@@ -46,12 +51,15 @@ public final class ZkmKnownArrayInlineTransformer implements Transformer, Opcode
         return total;
     }
 
-    private static int replaceDirectStaticArrayLoads(TransformContext context, MethodNode method) {
+    private static int replaceDirectStaticArrayLoads(TransformContext context,
+                                                     ReferenceCounter.Usage usage,
+                                                     MethodNode method) {
         int changes = 0;
         for (AbstractInsnNode insn : method.instructions.toArray()) {
             if (!(insn instanceof FieldInsnNode field)
                     || field.getOpcode() != GETSTATIC
                     || !field.desc.startsWith("[")
+                    || !safeArrayField(context, usage, field.owner, field.name, field.desc)
                     || context.isFieldExcluded(field.owner, field.name, field.desc)) {
                 continue;
             }
@@ -78,28 +86,19 @@ public final class ZkmKnownArrayInlineTransformer implements Transformer, Opcode
         return changes;
     }
 
-    private static int replaceLocalStaticArrayLoads(TransformContext context, MethodNode method) {
+    private static int replaceLocalStaticArrayLoads(TransformContext context,
+                                                    ReferenceCounter.Usage usage,
+                                                    String owner,
+                                                    MethodNode method) {
         int changes = 0;
-        Map<Integer, FieldRef> localArrays = new HashMap<>();
-        for (AbstractInsnNode insn : method.instructions.toArray()) {
-            if (insn instanceof VarInsnNode store && store.getOpcode() == ASTORE) {
-                AbstractInsnNode producer = AsmHelper.previousReal(store);
-                if (producer instanceof FieldInsnNode field
-                        && field.getOpcode() == GETSTATIC
-                        && field.desc.startsWith("[")
-                        && !context.isFieldExcluded(field.owner, field.name, field.desc)
-                        && context.knownValues().getStatic(field.owner, field.name, field.desc).isPresent()) {
-                    localArrays.put(store.var, new FieldRef(field.owner, field.name, field.desc));
-                } else {
-                    localArrays.remove(store.var);
-                }
-                continue;
-            }
+        AbstractInsnNode[] insns = method.instructions.toArray();
+        Map<Integer, FieldRef> stableLocals = stableArrayLocals(context, usage, method);
 
+        for (AbstractInsnNode insn : insns) {
             if (!(insn instanceof VarInsnNode load) || load.getOpcode() != ALOAD) {
                 continue;
             }
-            FieldRef field = localArrays.get(load.var);
+            FieldRef field = stableLocals.get(load.var);
             if (field == null) {
                 continue;
             }
@@ -124,6 +123,55 @@ public final class ZkmKnownArrayInlineTransformer implements Transformer, Opcode
             changes++;
         }
         return changes;
+    }
+
+    private static Map<Integer, FieldRef> stableArrayLocals(TransformContext context,
+                                                           ReferenceCounter.Usage usage,
+                                                           MethodNode method) {
+        Map<Integer, FieldRef> result = new HashMap<>();
+        Set<Integer> invalid = new HashSet<>();
+        for (AbstractInsnNode insn : method.instructions.toArray()) {
+            if (!(insn instanceof VarInsnNode store) || store.getOpcode() != ASTORE) {
+                continue;
+            }
+            AbstractInsnNode producer = AsmHelper.previousReal(store);
+            FieldRef candidate = null;
+            if (producer instanceof FieldInsnNode field
+                    && field.getOpcode() == GETSTATIC
+                    && field.desc.startsWith("[")
+                    && safeArrayField(context, usage, field.owner, field.name, field.desc)
+                    && !context.isFieldExcluded(field.owner, field.name, field.desc)
+                    && context.knownValues().getStatic(field.owner, field.name, field.desc).isPresent()) {
+                candidate = new FieldRef(field.owner, field.name, field.desc);
+            }
+            FieldRef previous = result.get(store.var);
+            if (candidate == null || invalid.contains(store.var)
+                    || previous != null && !previous.equals(candidate)) {
+                result.remove(store.var);
+                invalid.add(store.var);
+            } else {
+                result.put(store.var, candidate);
+            }
+        }
+        return result;
+    }
+
+    private static boolean safeArrayField(TransformContext context,
+                                          ReferenceCounter.Usage usage,
+                                          String ownerName,
+                                          String name,
+                                          String desc) {
+        if (usage.fieldWrites(ownerName, name, desc) > 1) {
+            return false;
+        }
+        return context.findClass(ownerName).map(owner -> {
+            for (FieldNode field : owner.fields) {
+                if (field.name.equals(name) && field.desc.equals(desc)) {
+                    return (field.access & ACC_PRIVATE) != 0 && (field.access & ACC_STATIC) != 0;
+                }
+            }
+            return false;
+        }).orElse(false);
     }
 
     private static int removeDeadStaticArrayLocalStores(TransformContext context, MethodNode method) {

@@ -71,7 +71,9 @@ public final class PeepholeCleanupTransformer implements Transformer, Opcodes {
             if (opcode == POP || opcode == POP2) {
                 AbstractInsnNode value = AsmHelper.previousReal(insn);
                 int slots = AsmHelper.constantSlotSize(value);
-                if (slots == (opcode == POP ? 1 : 2) || isLoadWithSlots(value, opcode == POP ? 1 : 2)) {
+                if (value != null && value.getNext() == insn
+                        && (slots == (opcode == POP ? 1 : 2)
+                        || isLoadWithSlots(value, opcode == POP ? 1 : 2))) {
                     method.instructions.remove(insn);
                     method.instructions.remove(value);
                     changes++;
@@ -80,7 +82,9 @@ public final class PeepholeCleanupTransformer implements Transformer, Opcodes {
             }
 
             if ((opcode == DUP || opcode == DUP2) && AsmHelper.nextReal(insn) instanceof InsnNode next) {
-                if ((opcode == DUP && next.getOpcode() == POP) || (opcode == DUP2 && next.getOpcode() == POP2)) {
+                if (insn.getNext() == next
+                        && ((opcode == DUP && next.getOpcode() == POP)
+                        || (opcode == DUP2 && next.getOpcode() == POP2))) {
                     method.instructions.remove(next);
                     method.instructions.remove(insn);
                     changes++;
@@ -88,7 +92,7 @@ public final class PeepholeCleanupTransformer implements Transformer, Opcodes {
                 }
             }
 
-            if (opcode == SWAP && AsmHelper.nextReal(insn) instanceof InsnNode next && next.getOpcode() == SWAP) {
+            if (opcode == SWAP && insn.getNext() instanceof InsnNode next && next.getOpcode() == SWAP) {
                 method.instructions.remove(next);
                 method.instructions.remove(insn);
                 changes++;
@@ -104,7 +108,7 @@ public final class PeepholeCleanupTransformer implements Transformer, Opcodes {
         }
         AbstractInsnNode valueInsn = AsmHelper.previousReal(jump);
         Optional<Integer> value = AsmHelper.intValue(valueInsn);
-        if (value.isEmpty()) {
+        if (value.isEmpty() || valueInsn.getNext() != jump) {
             return false;
         }
         replaceKnownBranch(method, valueInsn, jump, singleIntJump(opcode, value.get()));
@@ -120,7 +124,9 @@ public final class PeepholeCleanupTransformer implements Transformer, Opcodes {
         AbstractInsnNode leftInsn = AsmHelper.previousReal(rightInsn);
         Optional<Integer> right = AsmHelper.intValue(rightInsn);
         Optional<Integer> left = AsmHelper.intValue(leftInsn);
-        if (left.isEmpty() || right.isEmpty()) {
+        if (left.isEmpty() || right.isEmpty()
+                || leftInsn.getNext() != rightInsn
+                || rightInsn.getNext() != jump) {
             return false;
         }
         replaceKnownBranch(method, leftInsn, jump, intJump(opcode, left.get(), right.get()));

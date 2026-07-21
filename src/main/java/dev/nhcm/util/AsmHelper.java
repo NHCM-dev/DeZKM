@@ -226,7 +226,12 @@ public final class AsmHelper implements Opcodes {
         AbstractInsnNode cursor = first;
         while (cursor != null) {
             AbstractInsnNode next = cursor.getNext();
-            instructions.remove(cursor);
+            // Labels may be referenced by jumps, switches, line numbers, or exception
+            // table entries outside this range. Keep metadata anchors in place and let
+            // the later unreachable-code pass scrub labels that are genuinely dead.
+            if (cursor.getOpcode() >= 0) {
+                instructions.remove(cursor);
+            }
             if (cursor == last) {
                 break;
             }

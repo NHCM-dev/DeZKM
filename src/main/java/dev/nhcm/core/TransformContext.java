@@ -11,6 +11,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.LinkedHashSet;
+import java.util.Set;
 
 public final class TransformContext {
     private final Path input;
@@ -22,6 +24,7 @@ public final class TransformContext {
     private final KnownValueStore knownValues = new KnownValueStore();
     private final Map<String, byte[]> originalClassBytes;
     private final List<String> notes = new ArrayList<>();
+    private final Set<String> safetyRestoredClasses = new LinkedHashSet<>();
 
     public TransformContext(Path input,
                             Path output,
@@ -73,6 +76,14 @@ public final class TransformContext {
 
     public Map<String, byte[]> originalClassBytes() {
         return originalClassBytes;
+    }
+
+    public void markSafetyRestored(String owner) {
+        safetyRestoredClasses.add(owner);
+    }
+
+    public boolean isSafetyRestored(String owner) {
+        return safetyRestoredClasses.contains(owner);
     }
 
     public Optional<ClassNode> findClass(String internalName) {

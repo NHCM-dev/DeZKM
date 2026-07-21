@@ -29,8 +29,11 @@ public final class DeadZkmArtifactTransformer implements Transformer, Opcodes {
         int passChanges;
         int passes = 0;
         do {
+            passChanges = removeOwnClinitIgnoredReads(context);
             ReferenceCounter.Usage usage = ReferenceCounter.scan(context);
-            passChanges = removeDeadMethods(context, usage);
+            passChanges += promoteKnownFinalScalars(context, usage);
+            usage = ReferenceCounter.scan(context);
+            passChanges += removeDeadMethods(context, usage);
             usage = ReferenceCounter.scan(context);
             passChanges += discardDeadFieldStores(context, usage);
             usage = ReferenceCounter.scan(context);
@@ -38,6 +41,135 @@ public final class DeadZkmArtifactTransformer implements Transformer, Opcodes {
             total += passChanges;
         } while (passChanges > 0 && ++passes < 6);
         return total;
+    }
+
+    private static int removeOwnClinitIgnoredReads(TransformContext context) {
+        int changes = 0;
+        for (JarClass jarClass : context.classes()) {
+            if (context.isClassExcluded(jarClass)) {
+                continue;
+            }
+            for (MethodNode method : jarClass.node().methods) {
+                if (!method.name.equals("<clinit>") || context.isMethodExcluded(jarClass.node(), method)) {
+                    continue;
+                }
+                for (AbstractInsnNode instruction : method.instructions.toArray()) {
+                    if (!(instruction instanceof FieldInsnNode field)
+                            || field.getOpcode() != GETSTATIC
+                            || !field.owner.equals(jarClass.node().name)
+                            || !(field.getNext() instanceof InsnNode pop)
+                            || pop.getOpcode() != (Type.getType(field.desc).getSize() == 2 ? POP2 : POP)) {
+                        continue;
+                    }
+                    FieldNode fieldNode = findField(jarClass, field.name, field.desc);
+                    if (fieldNode == null || !isPrivateStaticArtifactField(fieldNode)) {
+                        continue;
+                    }
+                    method.instructions.remove(pop);
+                    method.instructions.remove(field);
+                    changes++;
+                }
+            }
+        }
+        return changes;
+    }
+
+    private static int promoteKnownFinalScalars(TransformContext context, ReferenceCounter.Usage usage) {
+        int changes = 0;
+        for (JarClass jarClass : context.classes()) {
+            if (context.isClassExcluded(jarClass)) {
+                continue;
+            }
+            MethodNode clinit = null;
+            for (MethodNode method : jarClass.node().methods) {
+                if (method.name.equals("<clinit>") && method.desc.equals("()V")) {
+                    clinit = method;
+                    break;
+                }
+            }
+            if (clinit == null || context.isMethodExcluded(jarClass.node(), clinit)) {
+                continue;
+            }
+            for (AbstractInsnNode instruction : clinit.instructions.toArray()) {
+                if (!(instruction instanceof FieldInsnNode put)
+                        || put.getOpcode() != PUTSTATIC
+                        || !put.owner.equals(jarClass.node().name)
+                        || usage.fieldWrites(put.owner, put.name, put.desc) != 1
+                        || context.isFieldExcluded(put.owner, put.name, put.desc)) {
+                    continue;
+                }
+                FieldNode field = findField(jarClass, put.name, put.desc);
+                if (field == null
+                        || (field.access & (ACC_STATIC | ACC_FINAL)) != (ACC_STATIC | ACC_FINAL)
+                        || field.value != null
+                        || !supportsConstantValue(field.desc)
+                        || hasReadBefore(clinit, put)) {
+                    continue;
+                }
+                java.util.Optional<Object> known = context.knownValues().getStatic(
+                        put.owner, put.name, put.desc);
+                if (known.isEmpty() || !constantValueCompatible(put.desc, known.get())) {
+                    continue;
+                }
+                field.value = normalizeConstantValue(put.desc, known.get());
+                clinit.instructions.insertBefore(put,
+                        new InsnNode(Type.getType(put.desc).getSize() == 2 ? POP2 : POP));
+                clinit.instructions.remove(put);
+                changes++;
+            }
+        }
+        return changes;
+    }
+
+    private static boolean hasReadBefore(MethodNode clinit, FieldInsnNode put) {
+        for (AbstractInsnNode instruction = clinit.instructions.getFirst();
+             instruction != null && instruction != put;
+             instruction = instruction.getNext()) {
+            if (instruction instanceof FieldInsnNode read
+                    && read.getOpcode() == GETSTATIC
+                    && read.owner.equals(put.owner)
+                    && read.name.equals(put.name)
+                    && read.desc.equals(put.desc)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean supportsConstantValue(String desc) {
+        return switch (desc) {
+            case "Z", "B", "C", "S", "I", "J", "F", "D", "Ljava/lang/String;" -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean constantValueCompatible(String desc, Object value) {
+        return switch (desc) {
+            case "Z", "B", "C", "S", "I" -> value instanceof Integer
+                    || value instanceof Boolean || value instanceof Byte
+                    || value instanceof Character || value instanceof Short;
+            case "J" -> value instanceof Long;
+            case "F" -> value instanceof Float;
+            case "D" -> value instanceof Double;
+            case "Ljava/lang/String;" -> value instanceof String;
+            default -> false;
+        };
+    }
+
+    private static Object normalizeConstantValue(String desc, Object value) {
+        if (desc.equals("Z")) {
+            return value instanceof Boolean bool ? (bool ? 1 : 0) : ((Number) value).intValue() != 0 ? 1 : 0;
+        }
+        if (desc.equals("C")) {
+            return value instanceof Character character ? (int) character : (int) (char) ((Number) value).intValue();
+        }
+        if (desc.equals("B")) {
+            return (int) ((Number) value).byteValue();
+        }
+        if (desc.equals("S")) {
+            return (int) ((Number) value).shortValue();
+        }
+        return value;
     }
 
     private int removeDeadMethods(TransformContext context, ReferenceCounter.Usage usage) {
@@ -155,6 +287,7 @@ public final class DeadZkmArtifactTransformer implements Transformer, Opcodes {
     private static boolean isZkmArtifactMethod(MethodNode method) {
         String desc = method.desc;
         if (desc.equals("(IJ)Ljava/lang/String;")
+                || desc.equals("(II)Ljava/lang/String;")
                 || desc.equals("(IJ)I")
                 || desc.equals("(IJ)Z")
                 || desc.equals("(IJ)B")

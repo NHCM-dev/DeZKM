@@ -48,7 +48,9 @@ public final class ZkmExceptionTrapCleanupTransformer implements Transformer, Op
             }
             ClassNode owner = jarClass.node();
             for (MethodNode method : owner.methods) {
-                if (context.isMethodExcluded(owner, method) || method.instructions.size() == 0) {
+                if (context.isMethodExcluded(owner, method)
+                        || method.name.equals("<clinit>")
+                        || method.instructions.size() == 0) {
                     continue;
                 }
                 int traps = removeZkmTrapBlocks(context, owner, method);

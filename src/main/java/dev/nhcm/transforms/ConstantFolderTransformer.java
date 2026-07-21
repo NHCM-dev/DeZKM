@@ -51,8 +51,7 @@ public final class ConstantFolderTransformer implements Transformer, Opcodes {
                 Optional<Integer> l = AsmHelper.intValue(left);
                 if (r.isPresent() && l.isPresent()) {
                     int value = intOp(opcode, l.get(), r.get());
-                    replace(method, left, insn, value);
-                    changes++;
+                    changes += replace(method, left, insn, value);
                 }
             } else if (isBinaryLong(opcode)) {
                 AbstractInsnNode right = AsmHelper.previousReal(insn);
@@ -61,8 +60,7 @@ public final class ConstantFolderTransformer implements Transformer, Opcodes {
                 Optional<Long> l = AsmHelper.longValue(left);
                 if (r.isPresent() && l.isPresent()) {
                     long value = longOp(opcode, l.get(), r.get());
-                    replace(method, left, insn, value);
-                    changes++;
+                    changes += replace(method, left, insn, value);
                 }
             } else if (opcode == LSHL || opcode == LSHR || opcode == LUSHR) {
                 AbstractInsnNode shift = AsmHelper.previousReal(insn);
@@ -75,8 +73,7 @@ public final class ConstantFolderTransformer implements Transformer, Opcodes {
                         case LSHR -> value.get() >> shiftValue.get();
                         default -> value.get() >>> shiftValue.get();
                     };
-                    replace(method, valueInsn, insn, folded);
-                    changes++;
+                    changes += replace(method, valueInsn, insn, folded);
                 }
             } else if (opcode == I2L || opcode == I2B || opcode == I2C || opcode == I2S) {
                 AbstractInsnNode valueInsn = AsmHelper.previousReal(insn);
@@ -88,15 +85,13 @@ public final class ConstantFolderTransformer implements Transformer, Opcodes {
                         case I2C -> (int) (char) value.get().intValue();
                         default -> (int) (short) value.get().intValue();
                     };
-                    replace(method, valueInsn, insn, folded);
-                    changes++;
+                    changes += replace(method, valueInsn, insn, folded);
                 }
             } else if (opcode == L2I) {
                 AbstractInsnNode valueInsn = AsmHelper.previousReal(insn);
                 Optional<Long> value = AsmHelper.longValue(valueInsn);
                 if (value.isPresent()) {
-                    replace(method, valueInsn, insn, (int) value.get().longValue());
-                    changes++;
+                    changes += replace(method, valueInsn, insn, (int) value.get().longValue());
                 }
             } else if (opcode == FADD || opcode == FSUB || opcode == FMUL || opcode == FDIV || opcode == FREM) {
                 AbstractInsnNode right = AsmHelper.previousReal(insn);
@@ -104,8 +99,7 @@ public final class ConstantFolderTransformer implements Transformer, Opcodes {
                 Optional<Float> r = AsmHelper.floatValue(right);
                 Optional<Float> l = AsmHelper.floatValue(left);
                 if (r.isPresent() && l.isPresent()) {
-                    replace(method, left, insn, floatOp(opcode, l.get(), r.get()));
-                    changes++;
+                    changes += replace(method, left, insn, floatOp(opcode, l.get(), r.get()));
                 }
             } else if (opcode == DADD || opcode == DSUB || opcode == DMUL || opcode == DDIV || opcode == DREM) {
                 AbstractInsnNode right = AsmHelper.previousReal(insn);
@@ -113,8 +107,7 @@ public final class ConstantFolderTransformer implements Transformer, Opcodes {
                 Optional<Double> r = AsmHelper.doubleValue(right);
                 Optional<Double> l = AsmHelper.doubleValue(left);
                 if (r.isPresent() && l.isPresent()) {
-                    replace(method, left, insn, doubleOp(opcode, l.get(), r.get()));
-                    changes++;
+                    changes += replace(method, left, insn, doubleOp(opcode, l.get(), r.get()));
                 }
             } else if (opcode == LCMP) {
                 AbstractInsnNode right = AsmHelper.previousReal(insn);
@@ -122,8 +115,7 @@ public final class ConstantFolderTransformer implements Transformer, Opcodes {
                 Optional<Long> r = AsmHelper.longValue(right);
                 Optional<Long> l = AsmHelper.longValue(left);
                 if (r.isPresent() && l.isPresent()) {
-                    replace(method, left, insn, Long.compare(l.get(), r.get()));
-                    changes++;
+                    changes += replace(method, left, insn, Long.compare(l.get(), r.get()));
                 }
             } else if (opcode == FCMPL || opcode == FCMPG) {
                 AbstractInsnNode right = AsmHelper.previousReal(insn);
@@ -131,8 +123,7 @@ public final class ConstantFolderTransformer implements Transformer, Opcodes {
                 Optional<Float> r = AsmHelper.floatValue(right);
                 Optional<Float> l = AsmHelper.floatValue(left);
                 if (r.isPresent() && l.isPresent()) {
-                    replace(method, left, insn, Float.compare(l.get(), r.get()));
-                    changes++;
+                    changes += replace(method, left, insn, Float.compare(l.get(), r.get()));
                 }
             } else if (opcode == DCMPL || opcode == DCMPG) {
                 AbstractInsnNode right = AsmHelper.previousReal(insn);
@@ -140,50 +131,55 @@ public final class ConstantFolderTransformer implements Transformer, Opcodes {
                 Optional<Double> r = AsmHelper.doubleValue(right);
                 Optional<Double> l = AsmHelper.doubleValue(left);
                 if (r.isPresent() && l.isPresent()) {
-                    replace(method, left, insn, Double.compare(l.get(), r.get()));
-                    changes++;
+                    changes += replace(method, left, insn, Double.compare(l.get(), r.get()));
                 }
             } else if (opcode == INEG) {
                 AbstractInsnNode valueInsn = AsmHelper.previousReal(insn);
                 Optional<Integer> value = AsmHelper.intValue(valueInsn);
                 if (value.isPresent()) {
-                    replace(method, valueInsn, insn, -value.get());
-                    changes++;
+                    changes += replace(method, valueInsn, insn, -value.get());
                 }
             } else if (opcode == LNEG) {
                 AbstractInsnNode valueInsn = AsmHelper.previousReal(insn);
                 Optional<Long> value = AsmHelper.longValue(valueInsn);
                 if (value.isPresent()) {
-                    replace(method, valueInsn, insn, -value.get());
-                    changes++;
+                    changes += replace(method, valueInsn, insn, -value.get());
                 }
             } else if (opcode == FNEG) {
                 AbstractInsnNode valueInsn = AsmHelper.previousReal(insn);
                 Optional<Float> value = AsmHelper.floatValue(valueInsn);
                 if (value.isPresent()) {
-                    replace(method, valueInsn, insn, -value.get());
-                    changes++;
+                    changes += replace(method, valueInsn, insn, -value.get());
                 }
             } else if (opcode == DNEG) {
                 AbstractInsnNode valueInsn = AsmHelper.previousReal(insn);
                 Optional<Double> value = AsmHelper.doubleValue(valueInsn);
                 if (value.isPresent()) {
-                    replace(method, valueInsn, insn, -value.get());
-                    changes++;
+                    changes += replace(method, valueInsn, insn, -value.get());
                 }
             } else if (opcode == I2F || opcode == I2D) {
                 AbstractInsnNode valueInsn = AsmHelper.previousReal(insn);
                 Optional<Integer> value = AsmHelper.intValue(valueInsn);
                 if (value.isPresent()) {
-                    replace(method, valueInsn, insn, opcode == I2F ? value.get().floatValue() : value.get().doubleValue());
-                    changes++;
+                    Object folded;
+                    if (opcode == I2F) {
+                        folded = Float.valueOf(value.get().floatValue());
+                    } else {
+                        folded = Double.valueOf(value.get().doubleValue());
+                    }
+                    changes += replace(method, valueInsn, insn, folded);
                 }
             } else if (opcode == L2F || opcode == L2D) {
                 AbstractInsnNode valueInsn = AsmHelper.previousReal(insn);
                 Optional<Long> value = AsmHelper.longValue(valueInsn);
                 if (value.isPresent()) {
-                    replace(method, valueInsn, insn, opcode == L2F ? value.get().floatValue() : value.get().doubleValue());
-                    changes++;
+                    Object folded;
+                    if (opcode == L2F) {
+                        folded = Float.valueOf(value.get().floatValue());
+                    } else {
+                        folded = Double.valueOf(value.get().doubleValue());
+                    }
+                    changes += replace(method, valueInsn, insn, folded);
                 }
             } else if (opcode == F2I || opcode == F2L || opcode == F2D) {
                 AbstractInsnNode valueInsn = AsmHelper.previousReal(insn);
@@ -194,8 +190,7 @@ public final class ConstantFolderTransformer implements Transformer, Opcodes {
                         case F2L -> value.get().longValue();
                         default -> value.get().doubleValue();
                     };
-                    replace(method, valueInsn, insn, folded);
-                    changes++;
+                    changes += replace(method, valueInsn, insn, folded);
                 }
             } else if (opcode == D2I || opcode == D2L || opcode == D2F) {
                 AbstractInsnNode valueInsn = AsmHelper.previousReal(insn);
@@ -206,19 +201,24 @@ public final class ConstantFolderTransformer implements Transformer, Opcodes {
                         case D2L -> value.get().longValue();
                         default -> value.get().floatValue();
                     };
-                    replace(method, valueInsn, insn, folded);
-                    changes++;
+                    changes += replace(method, valueInsn, insn, folded);
                 }
             }
         }
         return changes;
     }
 
-    private static void replace(MethodNode method, AbstractInsnNode first, AbstractInsnNode last, Object value) {
+    private static int replace(MethodNode method, AbstractInsnNode first, AbstractInsnNode last, Object value) {
+        for (AbstractInsnNode cursor = first.getNext(); cursor != null && cursor != last; cursor = cursor.getNext()) {
+            if (cursor instanceof org.objectweb.asm.tree.LabelNode) {
+                return 0;
+            }
+        }
         InsnList replacement = new InsnList();
         replacement.add(AsmHelper.pushConstant(value));
         method.instructions.insertBefore(first, replacement);
         AsmHelper.removeInclusive(method.instructions, first, last);
+        return 1;
     }
 
     private static boolean isBinaryInt(int opcode) {

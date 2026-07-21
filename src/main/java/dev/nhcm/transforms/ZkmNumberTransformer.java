@@ -15,11 +15,19 @@ import org.objectweb.asm.tree.InsnList;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.VarInsnNode;
+import org.objectweb.asm.tree.analysis.Analyzer;
+import org.objectweb.asm.tree.analysis.AnalyzerException;
+import org.objectweb.asm.tree.analysis.Frame;
+import org.objectweb.asm.tree.analysis.SourceInterpreter;
+import org.objectweb.asm.tree.analysis.SourceValue;
 
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 public final class ZkmNumberTransformer implements Transformer, Opcodes {
     @Override
@@ -35,6 +43,8 @@ public final class ZkmNumberTransformer implements Transformer, Opcodes {
 
         int changes = interpretStaticInitializers(context);
         Map<String, CachedNumberMethod> cachedMethods = detectCachedNumberMethods(context);
+        Map<String, SimpleCachedNumberMethod> simpleMethods = detectSimpleCachedNumberMethods(context);
+        simpleMethods.keySet().removeAll(cachedMethods.keySet());
         ConstantInterpreter interpreter = new ConstantInterpreter(context, 30_000);
         for (JarClass jarClass : context.classes()) {
             if (context.isClassExcluded(jarClass)) {
@@ -56,17 +66,24 @@ public final class ZkmNumberTransformer implements Transformer, Opcodes {
                         continue;
                     }
                     Type[] args = Type.getArgumentTypes(call.desc);
-                    ArgumentConstants constants = collectArgumentConstants(context, method, call, args);
+                    CachedNumberMethod cached = cachedMethods.get(methodKey(call.owner, call.name, call.desc));
+                    SimpleCachedNumberMethod simple = simpleMethods.get(methodKey(call.owner, call.name, call.desc));
+                    ArgumentConstants constants = collectArgumentConstants(
+                            context, jarClass.node().name, method, call, args, cached != null || simple != null);
                     if (constants == null) {
                         continue;
                     }
 
                     Object value = null;
-                    CachedNumberMethod cached = cachedMethods.get(methodKey(call.owner, call.name, call.desc));
                     if (cached != null && constants.values.length == 2
                             && constants.values[0] instanceof Number first
                             && constants.values[1] instanceof Number key) {
                         value = cached.decrypt(context, first.intValue(), key.longValue());
+                    }
+                    if (value == null && simple != null && constants.values.length == 2
+                            && constants.values[0] instanceof Number first
+                            && constants.values[1] instanceof Number key) {
+                        value = simple.decrypt(context, first.intValue(), key.longValue());
                     }
                     if (value != null && canInline(value)) {
                         replaceCall(method, call, constants, value);
@@ -96,6 +113,94 @@ public final class ZkmNumberTransformer implements Transformer, Opcodes {
             context.log().debug("zkm-numbers detected cached helpers: " + cachedMethods.size());
         }
         return changes;
+    }
+
+    private static Map<String, SimpleCachedNumberMethod> detectSimpleCachedNumberMethods(TransformContext context) {
+        Map<String, SimpleCachedNumberMethod> result = new HashMap<>();
+        for (JarClass jarClass : context.classes()) {
+            if (context.isClassExcluded(jarClass)) {
+                continue;
+            }
+            for (MethodNode method : jarClass.node().methods) {
+                if (context.isMethodExcluded(jarClass.node(), method)) {
+                    continue;
+                }
+                SimpleCachedNumberMethod detected = detectSimpleCachedNumberMethod(method);
+                if (detected != null) {
+                    result.put(methodKey(jarClass.node().name, method), detected);
+                }
+            }
+        }
+        return result;
+    }
+
+    private static SimpleCachedNumberMethod detectSimpleCachedNumberMethod(MethodNode method) {
+        Type[] args = Type.getArgumentTypes(method.desc);
+        Type returnType = Type.getReturnType(method.desc);
+        if ((method.access & ACC_STATIC) == 0
+                || args.length != 2
+                || args[0].getSort() != Type.INT
+                || args[1].getSort() != Type.LONG
+                || !isPrimitiveOrBoxable(returnType)) {
+            return null;
+        }
+
+        List<AbstractInsnNode> insns = AsmHelper.realInstructions(method);
+        FieldInsnNode pool = null;
+        int poolIndex = -1;
+        for (int i = 0; i + 2 < insns.size(); i++) {
+            if (insns.get(i) instanceof FieldInsnNode field
+                    && field.getOpcode() == GETSTATIC
+                    && field.desc.equals("[J")
+                    && insns.get(i + 2).getOpcode() == LALOAD) {
+                pool = field;
+                poolIndex = i;
+                break;
+            }
+        }
+        if (pool == null) {
+            return null;
+        }
+
+        int indexXor = 0;
+        int xorConstants = 0;
+        boolean sawFirstArgument = false;
+        for (int i = 0; i < poolIndex; i++) {
+            AbstractInsnNode insn = insns.get(i);
+            if (insn instanceof VarInsnNode load && load.getOpcode() == ILOAD && load.var == 0) {
+                sawFirstArgument = true;
+            }
+            if (insn.getOpcode() == IXOR) {
+                Optional<Integer> constant = AsmHelper.intValue(i > 0 ? insns.get(i - 1) : null);
+                if (constant.isPresent()) {
+                    indexXor ^= constant.get();
+                    xorConstants++;
+                }
+            }
+        }
+        if (!sawFirstArgument || xorConstants == 0) {
+            return null;
+        }
+
+        Long fixedKey = null;
+        boolean usesCallKey = false;
+        for (int i = poolIndex + 3; i < insns.size() && i <= poolIndex + 10; i++) {
+            if (insns.get(i) instanceof VarInsnNode load && load.getOpcode() == LLOAD && load.var == 1) {
+                usesCallKey = true;
+            }
+            Optional<Long> constant = AsmHelper.longValue(insns.get(i));
+            if (constant.isPresent()) {
+                fixedKey = constant.get();
+            }
+            if (insns.get(i).getOpcode() == LXOR) {
+                break;
+            }
+        }
+        if (!usesCallKey && fixedKey == null) {
+            return null;
+        }
+        return new SimpleCachedNumberMethod(pool.owner, pool.name, pool.desc,
+                indexXor, usesCallKey, fixedKey == null ? 0L : fixedKey, returnType);
     }
 
     private static int interpretStaticInitializers(TransformContext context) {
@@ -215,6 +320,14 @@ public final class ZkmNumberTransformer implements Transformer, Opcodes {
     }
 
     private static void replaceCall(MethodNode method, MethodInsnNode call, ArgumentConstants constants, Object value) {
+        if (!constants.separatedProducers.isEmpty()) {
+            method.instructions.insertBefore(call, AsmHelper.pushConstant(value));
+            for (AbstractInsnNode producer : constants.separatedProducers) {
+                method.instructions.remove(producer);
+            }
+            method.instructions.remove(call);
+            return;
+        }
         AbstractInsnNode first = constants.firstInsn == null ? call : constants.firstInsn;
         InsnList replacement = new InsnList();
         replacement.add(AsmHelper.pushConstant(value));
@@ -222,9 +335,75 @@ public final class ZkmNumberTransformer implements Transformer, Opcodes {
         AsmHelper.removeInclusive(method.instructions, first, call);
     }
 
-    private static ArgumentConstants collectArgumentConstants(TransformContext context, MethodNode method, MethodInsnNode call, Type[] args) {
+    private static ArgumentConstants collectArgumentConstants(TransformContext context,
+                                                              String owner,
+                                                              MethodNode method,
+                                                              MethodInsnNode call,
+                                                              Type[] args,
+                                                              boolean allowSeparatedConstants) {
         ValueResolver.Arguments arguments = ValueResolver.collectArguments(context, method, call, args);
-        return arguments == null ? null : new ArgumentConstants(arguments.firstInsn(), arguments.values());
+        if (arguments != null) {
+            return new ArgumentConstants(arguments.firstInsn(), arguments.values(), List.of());
+        }
+        return allowSeparatedConstants ? collectSeparatedConstantArguments(owner, method, call, args) : null;
+    }
+
+    private static ArgumentConstants collectSeparatedConstantArguments(String owner,
+                                                                       MethodNode method,
+                                                                       MethodInsnNode call,
+                                                                       Type[] args) {
+        if (args.length == 0) {
+            return null;
+        }
+        AbstractInsnNode[] instructions = method.instructions.toArray();
+        int callIndex = -1;
+        for (int i = 0; i < instructions.length; i++) {
+            if (instructions[i] == call) {
+                callIndex = i;
+                break;
+            }
+        }
+        if (callIndex < 0) {
+            return null;
+        }
+        try {
+            Frame<SourceValue>[] frames = new Analyzer<>(new SourceInterpreter()).analyze(owner, method);
+            Frame<SourceValue> frame = frames[callIndex];
+            if (frame == null || frame.getStackSize() < args.length) {
+                return null;
+            }
+            Object[] values = new Object[args.length];
+            AbstractInsnNode[] producers = new AbstractInsnNode[args.length];
+            Set<AbstractInsnNode> unique = Collections.newSetFromMap(new IdentityHashMap<>());
+            int stackIndex = frame.getStackSize();
+            for (int i = args.length - 1; i >= 0; i--) {
+                SourceValue source = frame.getStack(--stackIndex);
+                if (source == null || source.insns.size() != 1) {
+                    return null;
+                }
+                AbstractInsnNode producer = source.insns.iterator().next();
+                Optional<Object> constant = directConstant(producer, args[i]);
+                if (constant.isEmpty() || !unique.add(producer)) {
+                    return null;
+                }
+                values[i] = constant.get();
+                producers[i] = producer;
+            }
+            return new ArgumentConstants(null, values, List.of(producers));
+        } catch (AnalyzerException | RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private static Optional<Object> directConstant(AbstractInsnNode instruction, Type type) {
+        return switch (type.getSort()) {
+            case Type.BOOLEAN, Type.BYTE, Type.CHAR, Type.SHORT, Type.INT ->
+                    AsmHelper.intValue(instruction).map(value -> (Object) value);
+            case Type.LONG -> AsmHelper.longValue(instruction).map(value -> (Object) value);
+            case Type.FLOAT -> AsmHelper.floatValue(instruction).map(value -> (Object) value);
+            case Type.DOUBLE -> AsmHelper.doubleValue(instruction).map(value -> (Object) value);
+            default -> Optional.empty();
+        };
     }
 
     private static boolean isPrimitiveOrBoxable(Type type) {
@@ -256,10 +435,14 @@ public final class ZkmNumberTransformer implements Transformer, Opcodes {
     private static final class ArgumentConstants {
         final AbstractInsnNode firstInsn;
         final Object[] values;
+        final List<AbstractInsnNode> separatedProducers;
 
-        ArgumentConstants(AbstractInsnNode firstInsn, Object[] values) {
+        ArgumentConstants(AbstractInsnNode firstInsn,
+                          Object[] values,
+                          List<AbstractInsnNode> separatedProducers) {
             this.firstInsn = firstInsn;
             this.values = values;
+            this.separatedProducers = separatedProducers;
         }
     }
 
@@ -298,6 +481,37 @@ public final class ZkmNumberTransformer implements Transformer, Opcodes {
                 case Type.DOUBLE -> mode == NumberMode.DOUBLE_BITS
                         ? Double.longBitsToDouble(raw)
                         : (double) raw;
+                default -> null;
+            };
+        }
+    }
+
+    private record SimpleCachedNumberMethod(String arrayOwner,
+                                            String arrayName,
+                                            String arrayDesc,
+                                            int indexXor,
+                                            boolean usesCallKey,
+                                            long fixedKey,
+                                            Type returnType) {
+        Object decrypt(TransformContext context, int first, long callKey) {
+            Optional<Object> known = context.knownValues().getStatic(arrayOwner, arrayName, arrayDesc);
+            if (known.isEmpty() || !(known.get() instanceof long[] pool)) {
+                return null;
+            }
+            int index = first ^ indexXor;
+            if (index < 0 || index >= pool.length) {
+                return null;
+            }
+            long raw = pool[index] ^ (usesCallKey ? callKey : fixedKey);
+            return switch (returnType.getSort()) {
+                case Type.BOOLEAN -> ((int) raw) != 0 ? 1 : 0;
+                case Type.BYTE -> (int) (byte) raw;
+                case Type.CHAR -> (int) (char) raw;
+                case Type.SHORT -> (int) (short) raw;
+                case Type.INT -> (int) raw;
+                case Type.LONG -> raw;
+                case Type.FLOAT -> Float.intBitsToFloat((int) raw);
+                case Type.DOUBLE -> Double.longBitsToDouble(raw);
                 default -> null;
             };
         }

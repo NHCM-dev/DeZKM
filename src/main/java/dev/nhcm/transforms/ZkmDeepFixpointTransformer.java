@@ -72,6 +72,7 @@ public final class ZkmDeepFixpointTransformer implements Transformer {
         }
         if (decryptNumbers) {
             transformers.add(new ZkmNumberTransformer());
+            transformers.add(new ZkmStaticScalarTailTransformer());
             transformers.add(new ZkmKnownArrayInlineTransformer());
             transformers.add(new ZkmAccessorCleanupTransformer());
             transformers.add(new ZkmInlineFixpointTransformer(4));

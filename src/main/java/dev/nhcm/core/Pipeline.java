@@ -1,7 +1,11 @@
 package dev.nhcm.core;
 
+import dev.nhcm.analysis.BytecodeValidator;
+
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 public final class Pipeline {
     private final List<Transformer> transformers = new ArrayList<>();
@@ -15,6 +19,7 @@ public final class Pipeline {
 
     public List<Result> run(TransformContext context) throws Exception {
         List<Result> results = new ArrayList<>();
+        Set<String> validationState = context.options().debug ? validationFailures(context) : Set.of();
         for (Transformer transformer : transformers) {
             long started = System.nanoTime();
             context.log().info("Starting transformer: " + transformer.name());
@@ -40,12 +45,48 @@ public final class Pipeline {
             if (success) {
                 context.log().info(String.format("Finished transformer: %s, %,d changes, %d ms",
                         transformer.name(), changes, elapsedMs));
+                if (context.options().debug && !transformer.name().equals("bytecode-validation")) {
+                    Set<String> nextState = validationFailures(context);
+                    Set<String> introduced = new LinkedHashSet<>(nextState);
+                    introduced.removeAll(validationState);
+                    Set<String> repaired = new LinkedHashSet<>(validationState);
+                    repaired.removeAll(nextState);
+                    if (!introduced.isEmpty() || !repaired.isEmpty()) {
+                        context.log().debug("Validation delta after " + transformer.name()
+                                + ": introduced=" + summarized(introduced)
+                                + ", repaired=" + summarized(repaired));
+                    }
+                    validationState = nextState;
+                }
             } else {
                 context.log().warn("Continuing after failed transformer: " + transformer.name());
             }
             results.add(new Result(transformer.name(), changes, elapsedMs, success, error));
         }
         return results;
+    }
+
+    private static Set<String> validationFailures(TransformContext context) {
+        Set<String> failures = new LinkedHashSet<>();
+        for (JarClass jarClass : context.classes()) {
+            if (context.isClassExcluded(jarClass)) {
+                continue;
+            }
+            for (BytecodeValidator.Issue issue : BytecodeValidator.validate(jarClass.node())) {
+                failures.add(issue.location());
+            }
+        }
+        return failures;
+    }
+
+    private static String summarized(Set<String> values) {
+        if (values.isEmpty()) {
+            return "[]";
+        }
+        List<String> sample = new ArrayList<>(values);
+        int limit = Math.min(12, sample.size());
+        String suffix = sample.size() > limit ? ", ... +" + (sample.size() - limit) : "";
+        return sample.subList(0, limit) + suffix;
     }
 
     private static String safeMessage(Throwable throwable) {

@@ -44,12 +44,10 @@ public final class ZkmAccessorCleanupTransformer implements Transformer, Opcodes
         int passes = 0;
         do {
             passChanges = 0;
-            passChanges += removeNullGuardSetters(context, accessors);
             passChanges += inlineAccessorArrayLoads(context, accessors);
             passChanges += inlineKnownScalarGetters(context, accessors);
             passChanges += removeIgnoredGetterCalls(context, accessors);
             passChanges += exposeRemainingGetterFields(context, accessors);
-            passChanges += removeDefaultSetterCalls(context, accessors);
             passChanges += removeDeadSetterCalls(context, accessors);
             passChanges += removeDeadAccessorsAndFields(context);
             total += passChanges;
@@ -164,6 +162,7 @@ public final class ZkmAccessorCleanupTransformer implements Transformer, Opcodes
     }
 
     private static int inlineKnownScalarGetters(TransformContext context, Map<String, Accessor> accessors) {
+        ReferenceCounter.Usage usage = ReferenceCounter.scan(context);
         int changes = 0;
         for (JarClass jarClass : context.classes()) {
             if (context.isClassExcluded(jarClass)) {
@@ -178,7 +177,11 @@ public final class ZkmAccessorCleanupTransformer implements Transformer, Opcodes
                         continue;
                     }
                     Accessor accessor = accessors.get(methodKey(call.owner, call.name, call.desc));
-                    if (accessor == null || accessor.kind != Kind.GETTER || context.isFieldExcluded(accessor.owner, accessor.name, accessor.desc)) {
+                    if (accessor == null
+                            || accessor.kind != Kind.GETTER
+                            || !isPrivateStaticField(context, accessor)
+                            || usage.fieldWrites(accessor.owner, accessor.name, accessor.desc) > 1
+                            || context.isFieldExcluded(accessor.owner, accessor.name, accessor.desc)) {
                         continue;
                     }
                     Optional<Object> known = context.knownValues().getStatic(accessor.owner, accessor.name, accessor.desc);
@@ -212,6 +215,9 @@ public final class ZkmAccessorCleanupTransformer implements Transformer, Opcodes
                     AbstractInsnNode next = AsmHelper.nextReal(call);
                     if (accessor == null
                             || accessor.kind != Kind.GETTER
+                            || !call.owner.equals(jarClass.node().name)
+                            || (context.findMethod(call.owner, call.name, call.desc)
+                            .map(target -> (target.access & ACC_PRIVATE) == 0).orElse(true))
                             || next == null
                             || next.getOpcode() != popOpcode(accessor.desc)) {
                         continue;
@@ -369,11 +375,12 @@ public final class ZkmAccessorCleanupTransformer implements Transformer, Opcodes
                         continue;
                     }
                     Accessor accessor = accessors.get(methodKey(call.owner, call.name, call.desc));
-                    if (accessor == null
-                            || accessor.kind != Kind.SETTER
-                            || !isArtifactField(accessor.desc)
-                            || usage.fieldReads(accessor.owner, accessor.name, accessor.desc) != 0
-                            || context.isFieldExcluded(accessor.owner, accessor.name, accessor.desc)) {
+                      if (accessor == null
+                              || accessor.kind != Kind.SETTER
+                              || !isArtifactField(accessor.desc)
+                              || !isPrivateStaticField(context, accessor)
+                              || usage.fieldReads(accessor.owner, accessor.name, accessor.desc) != 0
+                              || context.isFieldExcluded(accessor.owner, accessor.name, accessor.desc)) {
                         continue;
                     }
                     removeSetterInvocation(method, call, accessor.desc);
@@ -499,7 +506,10 @@ public final class ZkmAccessorCleanupTransformer implements Transformer, Opcodes
                 if (accessor.isEmpty()) {
                     accessor = detectSetter(jarClass.node(), method);
                 }
-                if (accessor.isEmpty() || !isArtifactField(accessor.get().desc)) {
+                  if (accessor.isEmpty()
+                          || !isArtifactField(accessor.get().desc)
+                          || (method.access & ACC_PRIVATE) == 0
+                          || (method.access & ACC_STATIC) == 0) {
                     continue;
                 }
                 if (usage.methodCalls(jarClass.node().name, method.name, method.desc) == 0) {
@@ -519,8 +529,9 @@ public final class ZkmAccessorCleanupTransformer implements Transformer, Opcodes
             Iterator<FieldNode> fields = jarClass.node().fields.iterator();
             while (fields.hasNext()) {
                 FieldNode field = fields.next();
-                if (context.isFieldExcluded(jarClass.node(), field)
-                        || (field.access & ACC_STATIC) == 0
+                  if (context.isFieldExcluded(jarClass.node(), field)
+                          || (field.access & ACC_PRIVATE) == 0
+                          || (field.access & ACC_STATIC) == 0
                         || !isArtifactField(field.desc)
                         || usage.fieldReads(jarClass.node().name, field.name, field.desc) != 0
                         || usage.fieldWrites(jarClass.node().name, field.name, field.desc) != 0) {
@@ -531,6 +542,17 @@ public final class ZkmAccessorCleanupTransformer implements Transformer, Opcodes
             }
         }
         return changes;
+    }
+
+    private static boolean isPrivateStaticField(TransformContext context, Accessor accessor) {
+        return context.findClass(accessor.owner).map(owner -> {
+            for (FieldNode field : owner.fields) {
+                if (field.name.equals(accessor.name) && field.desc.equals(accessor.desc)) {
+                    return (field.access & ACC_PRIVATE) != 0 && (field.access & ACC_STATIC) != 0;
+                }
+            }
+            return false;
+        }).orElse(false);
     }
 
     private static Object arrayValue(Object array, int index, int opcode) {

@@ -12,10 +12,12 @@ import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.*;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 public final class ZkmStringTransformer implements Transformer, Opcodes {
     @Override
@@ -25,6 +27,7 @@ public final class ZkmStringTransformer implements Transformer, Opcodes {
 
     @Override
     public int transform(TransformContext context) {
+        int legacyJsr = replaceLegacyJsrStringAssignments(context);
         int interpreted = interpretStaticInitializers(context);
         int inlinePools = extractInlineXorPools(context);
         int desPools = extractDesPools(context);
@@ -34,9 +37,11 @@ public final class ZkmStringTransformer implements Transformer, Opcodes {
         int arrayLoadsFirst = replaceKnownArrayLoads(context);
         int invocations = replaceConstantStringInvocations(context);
         int arrayLoadsSecond = replaceKnownArrayLoads(context);
-        int changes = interpreted + inlinePools + desPools + inlineLongPools + localLongPools + localStores + arrayLoadsFirst + invocations + arrayLoadsSecond;
+        int changes = legacyJsr + interpreted + inlinePools + desPools + inlineLongPools + localLongPools
+                + localStores + arrayLoadsFirst + invocations + arrayLoadsSecond;
         if (context.options().debug && changes > 0) {
-            context.log().debug("zkm-strings breakdown: static=" + interpreted
+            context.log().debug("zkm-strings breakdown: legacyJsr=" + legacyJsr
+                    + ", static=" + interpreted
                     + ", xorPools=" + inlinePools
                     + ", desPools=" + desPools
                     + ", inlineLongPools=" + inlineLongPools
@@ -46,6 +51,112 @@ public final class ZkmStringTransformer implements Transformer, Opcodes {
                     + ", calls=" + invocations);
         }
         return changes;
+    }
+
+    private int replaceLegacyJsrStringAssignments(TransformContext context) {
+        int changes = 0;
+        for (JarClass jarClass : context.classes()) {
+            if (context.isClassExcluded(jarClass)) {
+                continue;
+            }
+            MethodNode clinit = findClinit(jarClass);
+            if (clinit == null || context.isMethodExcluded(jarClass.node(), clinit)) {
+                continue;
+            }
+            List<AbstractInsnNode> insns = AsmHelper.realInstructions(clinit);
+            Set<LabelNode> decodedSubroutines = new HashSet<>();
+            for (int i = 0; i + 3 < insns.size(); i++) {
+                Optional<Integer> key = AsmHelper.intValue(insns.get(i));
+                if (key.isEmpty()
+                        || !(insns.get(i + 1) instanceof LdcInsnNode ldc)
+                        || !(ldc.cst instanceof String encrypted)
+                        || !(insns.get(i + 2) instanceof JumpInsnNode jsr)
+                        || jsr.getOpcode() != JSR
+                        || !isLegacyJsrStringSink(context, insns.get(i + 3))) {
+                    continue;
+                }
+                int[] keyTable = extractLegacyJsrKeyTable(jsr);
+                if (keyTable == null) {
+                    continue;
+                }
+                String plain;
+                try {
+                    plain = ZkmAlgorithms.xorString(encrypted, key.get(), keyTable);
+                } catch (RuntimeException ignored) {
+                    continue;
+                }
+                clinit.instructions.insertBefore(insns.get(i), new LdcInsnNode(plain));
+                AsmHelper.removeInclusive(clinit.instructions, insns.get(i), jsr);
+                if (insns.get(i + 3) instanceof FieldInsnNode put) {
+                    context.knownValues().putStatic(put.owner, put.name, put.desc, plain);
+                }
+                decodedSubroutines.add(jsr.label);
+                changes++;
+                i += 3;
+            }
+            for (LabelNode entry : decodedSubroutines) {
+                removeUnusedLegacySubroutine(clinit, entry);
+            }
+        }
+        if (context.options().verbose && changes > 0) {
+            context.note("ZKM legacy JSR strings: decoded " + changes + " direct static assignments.");
+        }
+        return changes;
+    }
+
+    private static void removeUnusedLegacySubroutine(MethodNode method, LabelNode entry) {
+        for (AbstractInsnNode insn : method.instructions.toArray()) {
+            if (insn instanceof JumpInsnNode jump && jump.getOpcode() == JSR && jump.label == entry) {
+                return;
+            }
+        }
+        AbstractInsnNode cursor = entry;
+        int scanned = 0;
+        while (cursor != null && scanned++ < 500) {
+            if (cursor.getOpcode() == RET) {
+                AsmHelper.removeInclusive(method.instructions, entry, cursor);
+                return;
+            }
+            cursor = cursor.getNext();
+        }
+    }
+
+    private static boolean isLegacyJsrStringSink(TransformContext context, AbstractInsnNode sink) {
+        if (sink instanceof VarInsnNode store && store.getOpcode() == ASTORE) {
+            return true;
+        }
+        return sink instanceof FieldInsnNode put
+                && put.getOpcode() == PUTSTATIC
+                && put.desc.equals("Ljava/lang/String;")
+                && !context.isFieldExcluded(put.owner, put.name, put.desc);
+    }
+
+    private static int[] extractLegacyJsrKeyTable(JumpInsnNode jsr) {
+        AbstractInsnNode entry = AsmHelper.nextReal(jsr.label);
+        if (!(entry instanceof VarInsnNode store)
+                || store.getOpcode() != ASTORE
+                || !(AsmHelper.nextReal(entry) instanceof MethodInsnNode chars)
+                || chars.getOpcode() != INVOKEVIRTUAL
+                || !chars.owner.equals("java/lang/String")
+                || !chars.name.equals("toCharArray")
+                || !chars.desc.equals("()[C")) {
+            return null;
+        }
+        AbstractInsnNode cursor = entry;
+        int scanned = 0;
+        while (cursor != null && scanned++ < 400) {
+            if (cursor instanceof TableSwitchInsnNode table
+                    && table.min == 0
+                    && table.labels.size() >= 2
+                    && table.labels.size() <= 16) {
+                return readSwitchKeyTable(table);
+            }
+            if (cursor.getOpcode() == RET || cursor.getOpcode() == RETURN || cursor.getOpcode() == ATHROW) {
+                return null;
+            }
+            cursor = AsmHelper.nextReal(cursor);
+        }
+        return null;
     }
 
     private int extractInlineLongPools(TransformContext context) {
@@ -233,11 +344,16 @@ public final class ZkmStringTransformer implements Transformer, Opcodes {
             }
             int[] keyTable = extractSwitchKeyTable(clinit);
             if (keyTable == null || keyTable.length == 0) {
+                if (context.options().debug && containsMethod(clinit, "java/lang/String", "toCharArray")) {
+                    context.log().debug("xor pool skipped " + jarClass.node().name + ": no compact key switch");
+                }
                 continue;
             }
 
             List<AbstractInsnNode> insns = AsmHelper.realInstructions(clinit);
+            Integer expectedPoolSize = firstStringArraySize(insns);
             List<String> pool = new ArrayList<>();
+            List<List<String>> decodedCandidates = new ArrayList<>();
             for (int i = 0; i < insns.size(); i++) {
                 if (!(insns.get(i) instanceof LdcInsnNode ldc) || !(ldc.cst instanceof String encrypted)) {
                     continue;
@@ -251,17 +367,50 @@ public final class ZkmStringTransformer implements Transformer, Opcodes {
                     continue;
                 }
                 try {
-                    for (String segment : ZkmAlgorithms.splitStringPool(encrypted, offset)) {
-                        pool.add(ZkmAlgorithms.xorString(segment, key1, keyTable));
+                    List<String> segments = ZkmAlgorithms.splitStringPool(encrypted, offset);
+                    if (expectedPoolSize != null && pool.size() + segments.size() > expectedPoolSize) {
+                        continue;
+                    }
+                    List<String> decoded = new ArrayList<>(segments.size());
+                    for (String segment : segments) {
+                        decoded.add(ZkmAlgorithms.xorString(segment, key1, keyTable));
+                    }
+                    decodedCandidates.add(decoded);
+                    pool.addAll(decoded);
+                    if (expectedPoolSize != null && pool.size() == expectedPoolSize) {
+                        break;
                     }
                 } catch (Throwable ignored) {
                 }
             }
 
-            if (pool.isEmpty()) {
+            if (expectedPoolSize != null && pool.size() != expectedPoolSize) {
+                Map<Integer, String> enumNames = enumNamesByPoolIndex(
+                        jarClass.node(), clinit, expectedPoolSize);
+                List<String> strict = strictEnumPool(decodedCandidates, enumNames, expectedPoolSize);
+                if (!strict.isEmpty() && !matchesEnumPrefix(pool, enumNames)) {
+                    pool.clear();
+                    pool.addAll(strict);
+                }
+            }
+            if (expectedPoolSize != null
+                    && pool.size() < expectedPoolSize
+                    && completeEnumNamePool(jarClass.node(), clinit, pool, expectedPoolSize)
+                    && context.options().debug) {
+                context.log().debug("completed partial enum name pool " + jarClass.node().name
+                        + " with " + expectedPoolSize + " proven entries");
+            }
+            if (pool.isEmpty() || expectedPoolSize != null && pool.size() != expectedPoolSize) {
+                if (context.options().debug && expectedPoolSize != null) {
+                    context.log().debug("xor pool incomplete " + jarClass.node().name + ": expected "
+                            + expectedPoolSize + ", decoded " + pool.size() + ", keys=" + keyTable.length
+                            + (((jarClass.node().access & ACC_ENUM) != 0
+                            || "java/lang/Enum".equals(jarClass.node().superName)) ? ", partial=" + pool : ""));
+                }
                 continue;
             }
 
+            changes += recordInlineStringPoolFields(context, clinit, pool);
             changes += replaceLocalStringPoolLoads(clinit, pool);
 
             for (int i = 0; i < insns.size(); i++) {
@@ -283,6 +432,181 @@ public final class ZkmStringTransformer implements Transformer, Opcodes {
                         changes++;
                     }
                 }
+            }
+        }
+        return changes;
+    }
+
+    private static List<String> strictEnumPool(List<List<String>> candidates,
+                                               Map<Integer, String> namesByIndex,
+                                               int expectedSize) {
+        if (namesByIndex.size() != expectedSize) {
+            return List.of();
+        }
+        List<String> result = new ArrayList<>();
+        for (List<String> candidate : candidates) {
+            if (candidate.isEmpty() || result.size() + candidate.size() > expectedSize) {
+                continue;
+            }
+            boolean matches = true;
+            for (int i = 0; i < candidate.size(); i++) {
+                if (!candidate.get(i).equals(namesByIndex.get(result.size() + i))) {
+                    matches = false;
+                    break;
+                }
+            }
+            if (matches) {
+                result.addAll(candidate);
+                if (result.size() == expectedSize) {
+                    break;
+                }
+            }
+        }
+        return result;
+    }
+
+    private static boolean matchesEnumPrefix(List<String> pool, Map<Integer, String> namesByIndex) {
+        if (pool.isEmpty() || namesByIndex.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < pool.size(); i++) {
+            if (!pool.get(i).equals(namesByIndex.get(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static boolean completeEnumNamePool(ClassNode owner,
+                                        MethodNode clinit,
+                                        List<String> pool,
+                                        int expectedSize) {
+        if (pool.isEmpty()
+                || pool.size() >= expectedSize
+                || pool.size() * 2 < expectedSize
+                || ((owner.access & ACC_ENUM) == 0 && !"java/lang/Enum".equals(owner.superName))) {
+            return false;
+        }
+        Map<Integer, String> namesByIndex = enumNamesByPoolIndex(owner, clinit, expectedSize);
+        if (namesByIndex.size() != expectedSize || !matchesEnumPrefix(pool, namesByIndex)) {
+            return false;
+        }
+        for (int i = pool.size(); i < expectedSize; i++) {
+            String inferred = namesByIndex.get(i);
+            if (inferred == null) {
+                return false;
+            }
+            pool.add(inferred);
+        }
+        return true;
+    }
+
+    private static Map<Integer, String> enumNamesByPoolIndex(ClassNode owner,
+                                                              MethodNode clinit,
+                                                              int expectedSize) {
+        if ((owner.access & ACC_ENUM) == 0 && !"java/lang/Enum".equals(owner.superName)) {
+            return Map.of();
+        }
+        List<AbstractInsnNode> insns = AsmHelper.realInstructions(clinit);
+        Map<Integer, String> namesByIndex = new HashMap<>();
+        for (int i = 4; i < insns.size(); i++) {
+            if (insns.get(i).getOpcode() != AALOAD
+                    || !(insns.get(i - 2) instanceof VarInsnNode load)
+                    || load.getOpcode() != ALOAD
+                    || insns.get(i - 3).getOpcode() != DUP
+                    || !(insns.get(i - 4) instanceof TypeInsnNode create)
+                    || create.getOpcode() != NEW
+                    || !create.desc.equals(owner.name)) {
+                continue;
+            }
+            Optional<Integer> index = AsmHelper.intValue(insns.get(i - 1));
+            if (index.isEmpty() || index.get() < 0 || index.get() >= expectedSize) {
+                continue;
+            }
+            for (int j = i + 1; j < insns.size() && j <= i + 32; j++) {
+                if (!(insns.get(j) instanceof MethodInsnNode init)
+                        || init.getOpcode() != INVOKESPECIAL
+                        || !init.owner.equals(owner.name)
+                        || !init.name.equals("<init>")
+                        || !init.desc.startsWith("(Ljava/lang/String;I")) {
+                    continue;
+                }
+                AbstractInsnNode next = j + 1 < insns.size() ? insns.get(j + 1) : null;
+                if (next instanceof FieldInsnNode put
+                        && put.getOpcode() == PUTSTATIC
+                        && put.owner.equals(owner.name)
+                        && put.desc.equals("L" + owner.name + ";")) {
+                    namesByIndex.put(index.get(), put.name);
+                }
+                break;
+            }
+        }
+        return namesByIndex;
+    }
+
+    private static boolean containsMethod(MethodNode method, String owner, String name) {
+        for (AbstractInsnNode insn : method.instructions.toArray()) {
+            if (insn instanceof MethodInsnNode call && call.owner.equals(owner) && call.name.equals(name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Integer firstStringArraySize(List<AbstractInsnNode> insns) {
+        for (int i = 1; i < insns.size(); i++) {
+            if (insns.get(i) instanceof TypeInsnNode array
+                    && array.getOpcode() == ANEWARRAY
+                    && array.desc.equals("java/lang/String")) {
+                Optional<Integer> size = AsmHelper.intValue(insns.get(i - 1));
+                if (size.isPresent() && size.get() > 0) {
+                    return size.get();
+                }
+            }
+        }
+        return null;
+    }
+
+    private static int recordInlineStringPoolFields(TransformContext context,
+                                                    MethodNode clinit,
+                                                    List<String> pool) {
+        List<Integer> locals = findStringPoolLocals(clinit, pool.size());
+        if (locals.isEmpty()) {
+            return 0;
+        }
+        String[] values = pool.toArray(String[]::new);
+        int changes = 0;
+        for (AbstractInsnNode insn : clinit.instructions.toArray()) {
+            if (!(insn instanceof VarInsnNode load)
+                    || load.getOpcode() != ALOAD
+                    || !locals.contains(load.var)) {
+                continue;
+            }
+            AbstractInsnNode next = AsmHelper.nextReal(load);
+            if (!(next instanceof FieldInsnNode put)
+                    || put.getOpcode() != PUTSTATIC
+                    || !put.desc.equals("[Ljava/lang/String;")
+                    || context.isFieldExcluded(put.owner, put.name, put.desc)) {
+                continue;
+            }
+            if (putStaticIfAbsent(context, put, values.clone())) {
+                changes++;
+            }
+        }
+        for (AbstractInsnNode insn : clinit.instructions.toArray()) {
+            if (!(insn instanceof TypeInsnNode array)
+                    || array.getOpcode() != ANEWARRAY
+                    || !array.desc.equals("java/lang/String")
+                    || AsmHelper.intValue(AsmHelper.previousReal(array)).orElse(-1) != pool.size()) {
+                continue;
+            }
+            AbstractInsnNode next = AsmHelper.nextReal(array);
+            if (next instanceof FieldInsnNode put
+                    && put.getOpcode() == PUTSTATIC
+                    && put.desc.equals("[Ljava/lang/String;")
+                    && !context.isFieldExcluded(put.owner, put.name, put.desc)
+                    && putStaticIfAbsent(context, put, new String[pool.size()])) {
+                changes++;
             }
         }
         return changes;
@@ -662,6 +986,7 @@ public final class ZkmStringTransformer implements Transformer, Opcodes {
     private int replaceConstantStringInvocations(TransformContext context) {
         Map<String, DesStringMethod> stringMethods = new HashMap<>();
         Map<String, DesIntMethod> intMethods = new HashMap<>();
+        Map<String, IntIntXorStringMethod> intIntMethods = new HashMap<>();
         for (JarClass jarClass : context.classes()) {
             if (context.isClassExcluded(jarClass)) {
                 continue;
@@ -672,11 +997,12 @@ public final class ZkmStringTransformer implements Transformer, Opcodes {
                 }
                 detectDesStringMethod(method).ifPresent(info -> stringMethods.put(methodKey(jarClass.node().name, method), info));
                 detectDesIntMethod(method).ifPresent(info -> intMethods.put(methodKey(jarClass.node().name, method), info));
+                detectIntIntXorStringMethod(method).ifPresent(info -> intIntMethods.put(methodKey(jarClass.node().name, method), info));
             }
         }
 
         int changes = 0;
-        ConstantInterpreter interpreter = new ConstantInterpreter(context, 20_000);
+        ConstantInterpreter interpreter = new ConstantInterpreter(context, 200_000);
         for (JarClass jarClass : context.classes()) {
             if (context.isClassExcluded(jarClass)) {
                 continue;
@@ -707,8 +1033,17 @@ public final class ZkmStringTransformer implements Transformer, Opcodes {
                         value = stringMethod.decrypt(context, first, second);
                     }
 
-                    if (value == null) {
-                        DesIntMethod intMethod = intMethods.get(methodKey(call.owner, call.name, call.desc));
+                      if (value == null) {
+                          IntIntXorStringMethod intIntMethod = intIntMethods.get(methodKey(call.owner, call.name, call.desc));
+                          if (intIntMethod != null && constants.values.length == 2
+                                  && constants.values[0] instanceof Integer first
+                                  && constants.values[1] instanceof Integer second) {
+                              value = intIntMethod.decrypt(context, first, second);
+                          }
+                      }
+
+                      if (value == null) {
+                          DesIntMethod intMethod = intMethods.get(methodKey(call.owner, call.name, call.desc));
                         if (intMethod != null && constants.values.length == 2
                                 && constants.values[0] instanceof Integer first
                                 && constants.values[1] instanceof Long second) {
@@ -718,7 +1053,7 @@ public final class ZkmStringTransformer implements Transformer, Opcodes {
 
                     if (value == null && canInlineReturn(ret)) {
                         Optional<MethodNode> target = context.findMethod(call.owner, call.name, call.desc);
-                        if (target.isPresent() && target.get().instructions.size() < 700) {
+                          if (target.isPresent() && target.get().instructions.size() < 4_000) {
                             ClassNode targetOwner = context.findClass(call.owner).orElse(jarClass.node());
                             ConstantInterpreter.Result result = interpreter.executeMethod(targetOwner, target.get(), constants.values);
                             if (result.completed && result.returnValue != null && canInline(result.returnValue)) {
@@ -739,6 +1074,70 @@ public final class ZkmStringTransformer implements Transformer, Opcodes {
             }
         }
         return changes;
+    }
+
+    private Optional<IntIntXorStringMethod> detectIntIntXorStringMethod(MethodNode method) {
+        if (!method.desc.equals("(II)Ljava/lang/String;")) {
+            return Optional.empty();
+        }
+        List<AbstractInsnNode> insns = AsmHelper.realInstructions(method);
+        FieldInsnNode encryptedField = null;
+        for (int i = 3; i < insns.size(); i++) {
+            if (insns.get(i) instanceof MethodInsnNode call
+                    && call.owner.equals("java/lang/String")
+                    && call.name.equals("toCharArray")
+                    && call.desc.equals("()[C")
+                    && insns.get(i - 1).getOpcode() == AALOAD
+                    && insns.get(i - 3) instanceof FieldInsnNode field
+                    && field.getOpcode() == GETSTATIC
+                    && field.desc.equals("[Ljava/lang/String;")) {
+                encryptedField = field;
+                break;
+            }
+        }
+        Integer indexXor = null;
+        for (int i = 1; i < insns.size(); i++) {
+            if (insns.get(i).getOpcode() == IXOR) {
+                Optional<Integer> value = AsmHelper.intValue(insns.get(i - 1));
+                if (value.isPresent()) {
+                    indexXor = value.get();
+                    break;
+                }
+            }
+        }
+        int[] keyTable = extractLargeSwitchKeyTable(method);
+        if (encryptedField == null || indexXor == null || keyTable == null) {
+            return Optional.empty();
+        }
+        return Optional.of(new IntIntXorStringMethod(encryptedField.owner, encryptedField.name,
+                encryptedField.desc, indexXor, keyTable));
+    }
+
+    private static int[] extractLargeSwitchKeyTable(MethodNode method) {
+        for (AbstractInsnNode insn : method.instructions.toArray()) {
+            if (!(insn instanceof TableSwitchInsnNode table)
+                    || table.min != 0
+                    || table.labels.size() < 128
+                    || table.labels.size() > 256) {
+                continue;
+            }
+            int[] keys = new int[table.labels.size() + 1];
+            boolean valid = true;
+            for (int i = 0; i < table.labels.size(); i++) {
+                Optional<Integer> value = AsmHelper.intValue(AsmHelper.nextReal(table.labels.get(i)));
+                if (value.isEmpty()) {
+                    valid = false;
+                    break;
+                }
+                keys[i] = value.get();
+            }
+            Optional<Integer> defaultValue = AsmHelper.intValue(AsmHelper.nextReal(table.dflt));
+            if (valid && defaultValue.isPresent()) {
+                keys[keys.length - 1] = defaultValue.get();
+                return keys;
+            }
+        }
+        return null;
     }
 
     private Optional<DesStringMethod> detectDesStringMethod(MethodNode method) {
@@ -927,24 +1326,30 @@ public final class ZkmStringTransformer implements Transformer, Opcodes {
     private static int[] extractSwitchKeyTable(MethodNode method) {
         for (AbstractInsnNode insn : method.instructions.toArray()) {
             if (insn instanceof TableSwitchInsnNode table && table.min == 0 && table.labels.size() >= 2 && table.labels.size() <= 16) {
-                int[] keys = new int[table.labels.size() + 1];
-                boolean ok = true;
-                for (int i = 0; i < table.labels.size(); i++) {
-                    Optional<Integer> value = AsmHelper.intValue(AsmHelper.nextReal(table.labels.get(i)));
-                    if (value.isEmpty()) {
-                        ok = false;
-                        break;
-                    }
-                    keys[i] = value.get();
-                }
-                Optional<Integer> defaultValue = AsmHelper.intValue(AsmHelper.nextReal(table.dflt));
-                if (ok && defaultValue.isPresent()) {
-                    keys[keys.length - 1] = defaultValue.get();
+                int[] keys = readSwitchKeyTable(table);
+                if (keys != null) {
                     return keys;
                 }
             }
         }
         return null;
+    }
+
+    private static int[] readSwitchKeyTable(TableSwitchInsnNode table) {
+        int[] keys = new int[table.labels.size() + 1];
+        for (int i = 0; i < table.labels.size(); i++) {
+            Optional<Integer> value = AsmHelper.intValue(AsmHelper.nextReal(table.labels.get(i)));
+            if (value.isEmpty()) {
+                return null;
+            }
+            keys[i] = value.get();
+        }
+        Optional<Integer> defaultValue = AsmHelper.intValue(AsmHelper.nextReal(table.dflt));
+        if (defaultValue.isEmpty()) {
+            return null;
+        }
+        keys[keys.length - 1] = defaultValue.get();
+        return keys;
     }
 
     private static Integer findPreviousArraySize(List<AbstractInsnNode> insns, int index, int opcode) {
@@ -1011,6 +1416,47 @@ public final class ZkmStringTransformer implements Transformer, Opcodes {
     }
 
     private record ArrayLocal(int var, int size) {
+    }
+
+    private static final class IntIntXorStringMethod {
+        final String arrayOwner;
+        final String arrayName;
+        final String arrayDesc;
+        final int indexXor;
+        final int[] keyTable;
+
+        IntIntXorStringMethod(String arrayOwner, String arrayName, String arrayDesc, int indexXor, int[] keyTable) {
+            this.arrayOwner = arrayOwner;
+            this.arrayName = arrayName;
+            this.arrayDesc = arrayDesc;
+            this.indexXor = indexXor;
+            this.keyTable = keyTable;
+        }
+
+        String decrypt(TransformContext context, int first, int second) {
+            Optional<Object> known = context.knownValues().getStatic(arrayOwner, arrayName, arrayDesc);
+            if (known.isEmpty() || !(known.get() instanceof String[] encrypted)) {
+                return null;
+            }
+            int index = (first ^ indexXor) & 0xFFFF;
+            if (index >= encrypted.length || encrypted[index] == null || encrypted[index].isEmpty()) {
+                return null;
+            }
+            char[] chars = encrypted[index].toCharArray();
+            int selector = chars[0] & 0xFF;
+            int tableValue = selector < keyTable.length - 1
+                    ? keyTable[selector]
+                    : keyTable[keyTable.length - 1];
+            int key = (second & 0xFF) - tableValue;
+            if (key < 0) {
+                key += 256;
+            }
+            for (int i = 0; i < chars.length; i++) {
+                chars[i] ^= (char) key;
+                key = ((key >>> 3 | key << 5) ^ chars[i]) & 0xFF;
+            }
+            return new String(chars).intern();
+        }
     }
 
     private static final class DesStringMethod {
