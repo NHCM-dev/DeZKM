@@ -61,6 +61,8 @@ class ZkmNumberTransformerTest implements Opcodes {
         assertEquals(1, new ZkmNumberTransformer().transform(context));
         assertFalse(hasCall(caller, owner.name, "decrypt", "(IJ)I"));
         assertEquals(77, lastIntConstant(caller));
+        assertTrue(hasOpcode(caller, POP));
+        assertTrue(hasOpcode(caller, POP2));
         assertTrue(BytecodeValidator.validate(owner).isEmpty());
     }
 
@@ -118,6 +120,15 @@ class ZkmNumberTransformerTest implements Opcodes {
         for (AbstractInsnNode instruction : method.instructions.toArray()) {
             if (instruction instanceof MethodInsnNode call
                     && call.owner.equals(owner) && call.name.equals(name) && call.desc.equals(desc)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasOpcode(MethodNode method, int opcode) {
+        for (AbstractInsnNode instruction : method.instructions.toArray()) {
+            if (instruction.getOpcode() == opcode) {
                 return true;
             }
         }

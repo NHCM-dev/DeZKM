@@ -20,6 +20,10 @@ import org.objectweb.asm.tree.TableSwitchInsnNode;
 import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
+import javax.crypto.Cipher;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -132,6 +136,104 @@ class ZkmStringTransformerTest implements Opcodes {
         assertFalse(hasCall(caller, owner.name, "decrypt", "(II)Ljava/lang/String;"));
         assertTrue(hasString(caller, "hello"));
         assertTrue(BytecodeValidator.validate(owner).isEmpty());
+    }
+
+    @Test
+    void detectsOptionalInlineXorKeyFromTheCharacterDataPath() {
+        List<AbstractInsnNode> withoutOptionalKey = List.of(
+                new LdcInsnNode("encrypted"),
+                new InsnNode(CALOAD),
+                new InsnNode(ICONST_1),
+                new InsnNode(IXOR),
+                new InsnNode(I2C),
+                new InsnNode(CASTORE));
+        assertEquals(0, ZkmStringTransformer.findInlineXorKey(withoutOptionalKey, 0));
+
+        List<AbstractInsnNode> withOptionalKey = List.of(
+                new LdcInsnNode("encrypted"),
+                new InsnNode(CALOAD),
+                new InsnNode(ICONST_1),
+                new InsnNode(IXOR),
+                new IntInsnNode(BIPUSH, 37),
+                new InsnNode(IXOR),
+                new InsnNode(I2C),
+                new InsnNode(CASTORE));
+        assertEquals(37, ZkmStringTransformer.findInlineXorKey(withOptionalKey, 0));
+    }
+
+    @Test
+    void extractsDesStringPoolThatUsesALegacyJsrDecryptSubroutine() throws Exception {
+        long key = 0x1020304050607080L;
+        ClassNode owner = new ClassNode();
+        owner.version = V1_5;
+        owner.access = ACC_PUBLIC;
+        owner.name = "test/LegacyDesPool";
+        owner.superName = "java/lang/Object";
+        owner.fields.add(new FieldNode(ACC_PRIVATE | ACC_STATIC | ACC_FINAL,
+                "encrypted", "[Ljava/lang/String;", null, null));
+
+        MethodNode clinit = new MethodNode(ACC_STATIC, "<clinit>", "()V", null, null);
+        LabelNode decrypt = new LabelNode();
+        LabelNode end = new LabelNode();
+        clinit.instructions.add(new LdcInsnNode(key));
+        clinit.instructions.add(new VarInsnNode(LSTORE, 11));
+        clinit.instructions.add(new VarInsnNode(LLOAD, 11));
+        clinit.instructions.add(new InsnNode(POP2));
+        clinit.instructions.add(new InsnNode(ICONST_2));
+        clinit.instructions.add(new TypeInsnNode(ANEWARRAY, "java/lang/String"));
+        clinit.instructions.add(new VarInsnNode(ASTORE, 7));
+        addJsrEncryptedBlob(clinit, encryptDes("first", key), decrypt);
+        addJsrEncryptedBlob(clinit, encryptDes("second", key), decrypt);
+        clinit.instructions.add(new VarInsnNode(ALOAD, 7));
+        clinit.instructions.add(new FieldInsnNode(PUTSTATIC,
+                owner.name, "encrypted", "[Ljava/lang/String;"));
+        clinit.instructions.add(new JumpInsnNode(GOTO, end));
+        clinit.instructions.add(decrypt);
+        clinit.instructions.add(new VarInsnNode(ASTORE, 8));
+        clinit.instructions.add(new InsnNode(ACONST_NULL));
+        clinit.instructions.add(new InsnNode(ACONST_NULL));
+        clinit.instructions.add(new MethodInsnNode(INVOKEVIRTUAL,
+                "javax/crypto/Cipher", "doFinal", "([B)[B", false));
+        clinit.instructions.add(new InsnNode(POP));
+        clinit.instructions.add(new VarInsnNode(RET, 8));
+        clinit.instructions.add(end);
+        clinit.instructions.add(new InsnNode(RETURN));
+        clinit.maxLocals = 13;
+        clinit.maxStack = 3;
+        owner.methods.add(clinit);
+
+        TransformContext context = TransformerTestSupport.context(owner);
+
+        assertTrue(new ZkmStringTransformer().transform(context) > 0);
+        String[] pool = (String[]) context.knownValues()
+                .getStatic(owner.name, "encrypted", "[Ljava/lang/String;")
+                .orElseThrow();
+        assertEquals(List.of("first", "second"), List.of(pool));
+    }
+
+    private static void addJsrEncryptedBlob(MethodNode method, String encrypted, LabelNode decrypt) {
+        method.instructions.add(new LdcInsnNode(encrypted));
+        method.instructions.add(AsmHelper.pushConstant(encrypted.length()));
+        method.instructions.add(new VarInsnNode(ISTORE, 3));
+        method.instructions.add(new JumpInsnNode(JSR, decrypt));
+        method.instructions.add(new InsnNode(POP));
+    }
+
+    private static String encryptDes(String value, long key) throws Exception {
+        Cipher cipher = Cipher.getInstance("DES/CBC/PKCS5Padding");
+        cipher.init(Cipher.ENCRYPT_MODE,
+                new SecretKeySpec(longBytes(key), "DES"),
+                new IvParameterSpec(new byte[8]));
+        return new String(cipher.doFinal(value.getBytes(StandardCharsets.UTF_8)),
+                StandardCharsets.ISO_8859_1);
+    }
+
+    private static byte[] longBytes(long value) {
+        byte[] bytes = new byte[8];
+        for (int index = 0; index < bytes.length; index++) {
+            bytes[index] = (byte) (value >>> (56 - index * 8));
+        }
+        return bytes;
     }
 
     private static String encrypt(String value, int initialKey) {

@@ -4,6 +4,7 @@ import dev.nhcm.analysis.ReferenceCounter;
 import dev.nhcm.core.JarClass;
 import dev.nhcm.core.TransformContext;
 import dev.nhcm.core.Transformer;
+import dev.nhcm.util.AsmHelper;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
@@ -13,6 +14,7 @@ import org.objectweb.asm.tree.InsnNode;
 import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
+import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
 import java.util.Iterator;
@@ -62,7 +64,7 @@ public final class DeadZkmArtifactTransformer implements Transformer, Opcodes {
                         continue;
                     }
                     FieldNode fieldNode = findField(jarClass, field.name, field.desc);
-                    if (fieldNode == null || !isPrivateStaticArtifactField(fieldNode)) {
+                    if (fieldNode == null || !isArtifactField(context, field.owner, fieldNode)) {
                         continue;
                     }
                     method.instructions.remove(pop);
@@ -187,7 +189,9 @@ public final class DeadZkmArtifactTransformer implements Transformer, Opcodes {
                 if (!isPrivateStatic(method) || method.name.equals("<clinit>") || method.name.equals("<init>")) {
                     continue;
                 }
-                if (usage.methodCalls(jarClass.node().name, method.name, method.desc) != 0 || !isZkmArtifactMethod(method)) {
+                if (usage.methodCalls(jarClass.node().name, method.name, method.desc) != 0
+                        || !(context.isZkmArtifactMethod(jarClass.node().name, method.name, method.desc)
+                        || isZkmArtifactMethod(method))) {
                     continue;
                 }
                 iterator.remove();
@@ -218,7 +222,11 @@ public final class DeadZkmArtifactTransformer implements Transformer, Opcodes {
                         continue;
                     }
                     FieldNode fieldNode = findField(jarClass, field.name, field.desc);
-                    if (fieldNode == null || !isPrivateStaticArtifactField(fieldNode)) {
+                    if (fieldNode == null || !isArtifactField(context, field.owner, fieldNode)) {
+                        continue;
+                    }
+                    if (removeRebuiltArtifactStore(context, method, field)) {
+                        changes++;
                         continue;
                     }
                     method.instructions.insertBefore(field, new InsnNode(Type.getType(field.desc).getSize() == 2 ? POP2 : POP));
@@ -228,6 +236,153 @@ public final class DeadZkmArtifactTransformer implements Transformer, Opcodes {
             }
         }
         return changes;
+    }
+
+    private static boolean removeRebuiltArtifactStore(TransformContext context,
+                                                      MethodNode method,
+                                                      FieldInsnNode put) {
+        if (!method.name.equals("<clinit>")
+                || !method.desc.equals("()V")
+                || !context.areStaticPoolsRebuilt(put.owner)) {
+            return false;
+        }
+        AbstractInsnNode start = rebuiltValueStart(put);
+        if (start == null) {
+            return false;
+        }
+        AsmHelper.removeInclusive(method.instructions, start, put);
+        return true;
+    }
+
+    private static AbstractInsnNode rebuiltValueStart(FieldInsnNode put) {
+        AbstractInsnNode producer = AsmHelper.previousReal(put);
+        if (producer == null) {
+            return null;
+        }
+        if (producer.getOpcode() == ACONST_NULL
+                || AsmHelper.constantValue(producer).isPresent()) {
+            return producer;
+        }
+        if (producer instanceof MethodInsnNode init
+                && init.getOpcode() == INVOKESPECIAL
+                && init.owner.equals("java/util/HashMap")
+                && init.name.equals("<init>")
+                && init.desc.equals("(I)V")) {
+            AbstractInsnNode capacity = AsmHelper.previousReal(init);
+            AbstractInsnNode dup = AsmHelper.previousReal(capacity);
+            AbstractInsnNode allocation = AsmHelper.previousReal(dup);
+            if (AsmHelper.intValue(capacity).isPresent()
+                    && dup != null && dup.getOpcode() == DUP
+                    && allocation instanceof TypeInsnNode type
+                    && type.getOpcode() == NEW
+                    && type.desc.equals("java/util/HashMap")) {
+                return allocation;
+            }
+            return null;
+        }
+        if (!put.desc.startsWith("[")) {
+            return null;
+        }
+        int scanned = 0;
+        for (AbstractInsnNode cursor = producer;
+             cursor != null && scanned++ < 10_000;
+             cursor = AsmHelper.previousReal(cursor)) {
+            if (cursor.getOpcode() == ANEWARRAY || cursor.getOpcode() == NEWARRAY) {
+                AbstractInsnNode lengthInsn = AsmHelper.previousReal(cursor);
+                java.util.Optional<Integer> length = AsmHelper.intValue(lengthInsn);
+                if (length.isPresent()
+                        && length.get() >= 0
+                        && matchesArrayAllocation(cursor, put.desc)
+                        && matchesGeneratedArrayTail(cursor, put, length.get(), put.desc)) {
+                    return lengthInsn;
+                }
+            }
+            if (cursor instanceof FieldInsnNode
+                    || cursor instanceof MethodInsnNode
+                    || cursor instanceof org.objectweb.asm.tree.JumpInsnNode
+                    || cursor instanceof org.objectweb.asm.tree.TableSwitchInsnNode
+                    || cursor instanceof org.objectweb.asm.tree.LookupSwitchInsnNode
+                    || cursor.getOpcode() == RETURN
+                    || cursor.getOpcode() == ATHROW) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static boolean matchesArrayAllocation(AbstractInsnNode allocation, String desc) {
+        if (allocation instanceof TypeInsnNode reference
+                && allocation.getOpcode() == ANEWARRAY) {
+            if (desc.startsWith("[L") && desc.endsWith(";")) {
+                return reference.desc.equals(desc.substring(2, desc.length() - 1));
+            }
+            return desc.startsWith("[[") && reference.desc.equals(desc.substring(1));
+        }
+        if (!(allocation instanceof org.objectweb.asm.tree.IntInsnNode primitive)
+                || allocation.getOpcode() != NEWARRAY) {
+            return false;
+        }
+        int expected = switch (desc) {
+            case "[Z" -> T_BOOLEAN;
+            case "[B" -> T_BYTE;
+            case "[C" -> T_CHAR;
+            case "[S" -> T_SHORT;
+            case "[I" -> T_INT;
+            case "[J" -> T_LONG;
+            case "[F" -> T_FLOAT;
+            case "[D" -> T_DOUBLE;
+            default -> -1;
+        };
+        return primitive.operand == expected;
+    }
+
+    private static boolean matchesGeneratedArrayTail(AbstractInsnNode allocation,
+                                                     FieldInsnNode put,
+                                                     int length,
+                                                     String desc) {
+        AbstractInsnNode cursor = AsmHelper.nextReal(allocation);
+        if (cursor == put) {
+            return true;
+        }
+        int expectedStore = arrayStoreOpcode(desc);
+        if (expectedStore < 0) {
+            return false;
+        }
+        int index = 0;
+        while (cursor != null && cursor != put) {
+            if (cursor.getOpcode() != DUP) {
+                return false;
+            }
+            AbstractInsnNode indexInsn = AsmHelper.nextReal(cursor);
+            AbstractInsnNode valueInsn = AsmHelper.nextReal(indexInsn);
+            AbstractInsnNode storeInsn = AsmHelper.nextReal(valueInsn);
+            java.util.Optional<Integer> actualIndex = AsmHelper.intValue(indexInsn);
+            if (actualIndex.isEmpty()
+                    || actualIndex.get() != index
+                    || valueInsn == null
+                    || valueInsn.getOpcode() != ACONST_NULL
+                    && AsmHelper.constantValue(valueInsn).isEmpty()
+                    || storeInsn == null
+                    || storeInsn.getOpcode() != expectedStore) {
+                return false;
+            }
+            index++;
+            cursor = AsmHelper.nextReal(storeInsn);
+        }
+        return cursor == put && index == length;
+    }
+
+    private static int arrayStoreOpcode(String desc) {
+        return switch (desc) {
+            case "[Z", "[B" -> BASTORE;
+            case "[C" -> CASTORE;
+            case "[S" -> SASTORE;
+            case "[I" -> IASTORE;
+            case "[J" -> LASTORE;
+            case "[F" -> FASTORE;
+            case "[D" -> DASTORE;
+            default -> desc.startsWith("[L") || desc.startsWith("[[") ? AASTORE : -1;
+        };
     }
 
     private int removeDeadFields(TransformContext context, ReferenceCounter.Usage usage) {
@@ -242,7 +397,7 @@ public final class DeadZkmArtifactTransformer implements Transformer, Opcodes {
                 if (context.isFieldExcluded(jarClass.node(), field)) {
                     continue;
                 }
-                if (!isPrivateStaticArtifactField(field)) {
+                if (!isArtifactField(context, jarClass.node().name, field)) {
                     continue;
                 }
                 if (usage.fieldReads(jarClass.node().name, field.name, field.desc) != 0
@@ -269,54 +424,49 @@ public final class DeadZkmArtifactTransformer implements Transformer, Opcodes {
         return (method.access & ACC_PRIVATE) != 0 && (method.access & ACC_STATIC) != 0;
     }
 
-    private static boolean isPrivateStaticArtifactField(FieldNode field) {
-        if ((field.access & ACC_PRIVATE) == 0 || (field.access & ACC_STATIC) == 0) {
-            return false;
-        }
-        if (field.desc.startsWith("[")) {
-            return true;
-        }
-        return field.desc.equals("Ljava/util/Map;")
-                || field.desc.equals("Ljava/util/HashMap;")
-                || field.desc.equals("Ljava/util/concurrent/ConcurrentHashMap;")
-                || field.desc.equals("Ljavax/crypto/Cipher;")
-                || field.desc.equals("Ljavax/crypto/SecretKeyFactory;")
-                || field.desc.equals("Ljavax/crypto/spec/IvParameterSpec;");
+    private static boolean isArtifactField(TransformContext context, String owner, FieldNode field) {
+        return context.isZkmArtifactField(owner, field.name, field.desc);
     }
 
     private static boolean isZkmArtifactMethod(MethodNode method) {
-        String desc = method.desc;
-        if (desc.equals("(IJ)Ljava/lang/String;")
-                || desc.equals("(II)Ljava/lang/String;")
-                || desc.equals("(IJ)I")
-                || desc.equals("(IJ)Z")
-                || desc.equals("(IJ)B")
-                || desc.equals("(IJ)C")
-                || desc.equals("(IJ)S")
-                || desc.equals("(IJ)J")
-                || desc.equals("(IJ)F")
-                || desc.equals("(IJ)D")
-                || desc.equals("(JJ)I")
-                || desc.equals("(JJ)Ljava/lang/Class;")
-                || desc.equals("(JJ)Ljava/lang/reflect/Field;")
-                || desc.equals("(JJ)Ljava/lang/reflect/Method;")
-                || desc.equals("(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;")
-                || desc.equals("(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/invoke/MutableCallSite;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/Object;")
-                || desc.equals("(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/invoke/MutableCallSite;Ljava/lang/String;Ljava/lang/invoke/MethodType;JJ)Ljava/lang/invoke/MethodHandle;")) {
+        if (isExceptionPassthrough(method)) {
             return true;
         }
-        if (isExceptionPassthrough(method)) {
+        if (isInlineStringDecryptor(method)) {
             return true;
         }
 
         boolean hasCrypto = false;
         boolean hasMethodHandles = false;
         boolean hasReflection = false;
+        boolean readsStaticArray = false;
+        boolean hasLargeSwitch = false;
+        int bitOperations = 0;
         for (AbstractInsnNode insn : method.instructions.toArray()) {
             if (insn instanceof LdcInsnNode ldc && ldc.cst instanceof String value) {
                 if (value.startsWith("DES/CBC/")) {
                     hasCrypto = true;
                 }
+            }
+            if (insn instanceof FieldInsnNode field
+                    && field.getOpcode() == GETSTATIC
+                    && field.desc.startsWith("[")) {
+                readsStaticArray = true;
+            }
+            if (insn instanceof org.objectweb.asm.tree.TableSwitchInsnNode table) {
+                hasLargeSwitch |= table.labels.size() >= 16;
+            }
+            if (insn instanceof org.objectweb.asm.tree.LookupSwitchInsnNode lookup) {
+                hasLargeSwitch |= lookup.labels.size() >= 16;
+            }
+            int opcode = insn.getOpcode();
+            if (opcode == IXOR || opcode == LXOR
+                    || opcode == IAND || opcode == LAND
+                    || opcode == IOR || opcode == LOR
+                    || opcode == ISHL || opcode == LSHL
+                    || opcode == ISHR || opcode == LSHR
+                    || opcode == IUSHR || opcode == LUSHR) {
+                bitOperations++;
             }
             if (insn instanceof MethodInsnNode call) {
                 if (call.owner.startsWith("javax/crypto/")) {
@@ -330,7 +480,40 @@ public final class DeadZkmArtifactTransformer implements Transformer, Opcodes {
                 }
             }
         }
-        return hasCrypto || hasMethodHandles || hasReflection;
+        return hasCrypto
+                || hasMethodHandles
+                || hasReflection
+                || readsStaticArray && hasLargeSwitch && bitOperations >= 3;
+    }
+
+    private static boolean isInlineStringDecryptor(MethodNode method) {
+        if (Type.getReturnType(method.desc).getSort() != Type.OBJECT
+                || !Type.getReturnType(method.desc).getInternalName().equals("java/lang/String")
+                || Type.getArgumentTypes(method.desc).length < 2) {
+            return false;
+        }
+        boolean readsStringArray = false;
+        boolean chars = false;
+        boolean keySwitch = false;
+        boolean xor = false;
+        for (AbstractInsnNode insn : method.instructions.toArray()) {
+            if (insn instanceof FieldInsnNode field
+                    && field.getOpcode() == GETSTATIC
+                    && field.desc.equals("[Ljava/lang/String;")) {
+                readsStringArray = true;
+            } else if (insn instanceof MethodInsnNode call
+                    && call.owner.equals("java/lang/String")
+                    && call.name.equals("toCharArray")
+                    && call.desc.equals("()[C")) {
+                chars = true;
+            } else if (insn instanceof org.objectweb.asm.tree.TableSwitchInsnNode
+                    || insn instanceof org.objectweb.asm.tree.LookupSwitchInsnNode) {
+                keySwitch = true;
+            } else if (insn.getOpcode() == IXOR) {
+                xor = true;
+            }
+        }
+        return readsStringArray && chars && keySwitch && xor;
     }
 
     private static boolean isExceptionPassthrough(MethodNode method) {

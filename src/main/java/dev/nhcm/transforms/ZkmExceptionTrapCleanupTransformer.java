@@ -1,9 +1,11 @@
 package dev.nhcm.transforms;
 
+import dev.nhcm.analysis.BytecodeValidator;
 import dev.nhcm.core.JarClass;
 import dev.nhcm.core.TransformContext;
 import dev.nhcm.core.Transformer;
 import dev.nhcm.util.AsmHelper;
+import dev.nhcm.util.ValueResolver;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
@@ -42,6 +44,7 @@ public final class ZkmExceptionTrapCleanupTransformer implements Transformer, Op
         int removedTryCatch = 0;
         int removedUnreachable = 0;
         int touchedMethods = 0;
+        int rolledBackMethods = 0;
         for (JarClass jarClass : context.classes()) {
             if (context.isClassExcluded(jarClass)) {
                 continue;
@@ -53,9 +56,24 @@ public final class ZkmExceptionTrapCleanupTransformer implements Transformer, Op
                         || method.instructions.size() == 0) {
                     continue;
                 }
+                MethodNode backup = copyMethod(method);
                 int traps = removeZkmTrapBlocks(context, owner, method);
                 int unreachable = removeUnreachable(method);
                 if (traps > 0 || unreachable > 0) {
+                    java.util.List<BytecodeValidator.Issue> issues =
+                            BytecodeValidator.validateMethod(owner, method);
+                    if (!issues.isEmpty()) {
+                        int index = owner.methods.indexOf(method);
+                        owner.methods.set(index, backup);
+                        ValueResolver.invalidateAnalysis(method);
+                        if (context.options().debug) {
+                            context.log().debug("zkm-trap-cleanup rolled back "
+                                    + issues.get(0).location() + ": "
+                                    + issues.get(0).message());
+                        }
+                        rolledBackMethods++;
+                        continue;
+                    }
                     touchedMethods++;
                 }
                 removedTryCatch += traps;
@@ -64,11 +82,20 @@ public final class ZkmExceptionTrapCleanupTransformer implements Transformer, Op
         }
 
         int changes = removedTryCatch + removedUnreachable;
-        if (context.options().verbose && changes > 0) {
+        if (context.options().verbose && (changes > 0 || rolledBackMethods > 0)) {
             context.note("ZKM exception traps: removed " + removedTryCatch + " try/catch blocks and "
-                    + removedUnreachable + " unreachable instructions across " + touchedMethods + " methods.");
+                    + removedUnreachable + " unreachable instructions across " + touchedMethods
+                    + " methods; validation rolled back " + rolledBackMethods + " methods.");
         }
         return changes;
+    }
+
+    private static MethodNode copyMethod(MethodNode method) {
+        MethodNode copy = new MethodNode(ASM9, method.access, method.name, method.desc,
+                method.signature,
+                method.exceptions == null ? null : method.exceptions.toArray(String[]::new));
+        method.accept(copy);
+        return copy;
     }
 
     private static int removeZkmTrapBlocks(TransformContext context, ClassNode owner, MethodNode method) {
@@ -79,7 +106,9 @@ public final class ZkmExceptionTrapCleanupTransformer implements Transformer, Op
         Iterator<TryCatchBlockNode> iterator = method.tryCatchBlocks.iterator();
         while (iterator.hasNext()) {
             TryCatchBlockNode block = iterator.next();
-            if (!isRuntimeTrapType(block.type) || !handlerCallsPassthrough(context, owner, block.handler)) {
+            if (!isRuntimeTrapType(block.type)
+                    || !(handlerIsPureRethrow(block.handler)
+                    || handlerCallsPassthrough(context, owner, block.handler))) {
                 continue;
             }
             iterator.remove();
@@ -90,6 +119,23 @@ public final class ZkmExceptionTrapCleanupTransformer implements Transformer, Op
 
     private static boolean isRuntimeTrapType(String type) {
         return type == null || isThrowableLike(type);
+    }
+
+    private static boolean handlerIsPureRethrow(LabelNode handler) {
+        AbstractInsnNode first = AsmHelper.nextReal(handler);
+        if (first != null && first.getOpcode() == ATHROW) {
+            return true;
+        }
+        if (!(first instanceof VarInsnNode store) || store.getOpcode() != ASTORE) {
+            return false;
+        }
+        AbstractInsnNode loadInsn = AsmHelper.nextReal(first);
+        AbstractInsnNode throwInsn = AsmHelper.nextReal(loadInsn);
+        return loadInsn instanceof VarInsnNode load
+                && load.getOpcode() == ALOAD
+                && load.var == store.var
+                && throwInsn != null
+                && throwInsn.getOpcode() == ATHROW;
     }
 
     private static boolean handlerCallsPassthrough(TransformContext context, ClassNode owner, LabelNode handler) {

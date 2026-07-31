@@ -1,8 +1,11 @@
 package dev.nhcm.core;
 
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.AbstractInsnNode;
+import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.FieldNode;
 import org.objectweb.asm.tree.MethodNode;
+import org.objectweb.asm.Opcodes;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -25,6 +28,10 @@ public final class TransformContext {
     private final Map<String, byte[]> originalClassBytes;
     private final List<String> notes = new ArrayList<>();
     private final Set<String> safetyRestoredClasses = new LinkedHashSet<>();
+    private final Set<String> zkmArtifactFields = new LinkedHashSet<>();
+    private final Set<String> zkmArtifactFieldPatterns = new LinkedHashSet<>();
+    private final Set<String> zkmArtifactMethods = new LinkedHashSet<>();
+    private final Set<String> rebuiltStaticPoolClasses = new LinkedHashSet<>();
 
     public TransformContext(Path input,
                             Path output,
@@ -84,6 +91,42 @@ public final class TransformContext {
 
     public boolean isSafetyRestored(String owner) {
         return safetyRestoredClasses.contains(owner);
+    }
+
+    public void markZkmArtifactField(String owner, String name, String desc) {
+        zkmArtifactFields.add(owner + "." + name + ":" + desc);
+        zkmArtifactFieldPatterns.add(name + ":" + desc);
+    }
+
+    public boolean isZkmArtifactField(String owner, String name, String desc) {
+        return zkmArtifactFields.contains(owner + "." + name + ":" + desc);
+    }
+
+    public boolean matchesZkmArtifactFieldPattern(String name, String desc) {
+        return zkmArtifactFieldPatterns.contains(name + ":" + desc);
+    }
+
+    public void markZkmArtifactMethod(String owner, MethodNode method) {
+        zkmArtifactMethods.add(owner + "." + method.name + method.desc);
+        for (AbstractInsnNode insn : method.instructions.toArray()) {
+            if (insn instanceof FieldInsnNode field
+                    && (field.getOpcode() == Opcodes.GETSTATIC
+                    || field.getOpcode() == Opcodes.PUTSTATIC)) {
+                markZkmArtifactField(field.owner, field.name, field.desc);
+            }
+        }
+    }
+
+    public boolean isZkmArtifactMethod(String owner, String name, String desc) {
+        return zkmArtifactMethods.contains(owner + "." + name + desc);
+    }
+
+    public void markStaticPoolsRebuilt(String owner) {
+        rebuiltStaticPoolClasses.add(owner);
+    }
+
+    public boolean areStaticPoolsRebuilt(String owner) {
+        return rebuiltStaticPoolClasses.contains(owner);
     }
 
     public Optional<ClassNode> findClass(String internalName) {

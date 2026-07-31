@@ -6,15 +6,38 @@ import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.IincInsnNode;
+import org.objectweb.asm.tree.InsnNode;
+import org.objectweb.asm.tree.JumpInsnNode;
+import org.objectweb.asm.tree.LabelNode;
 import org.objectweb.asm.tree.LdcInsnNode;
+import org.objectweb.asm.tree.LookupSwitchInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
+import org.objectweb.asm.tree.TableSwitchInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
+import org.objectweb.asm.tree.analysis.Analyzer;
+import org.objectweb.asm.tree.analysis.AnalyzerException;
+import org.objectweb.asm.tree.analysis.Frame;
+import org.objectweb.asm.tree.analysis.SourceInterpreter;
+import org.objectweb.asm.tree.analysis.SourceValue;
 
+import java.util.IdentityHashMap;
+import java.util.Map;
 import java.util.Optional;
 
 public final class ValueResolver implements Opcodes {
+    private static final ThreadLocal<Map<MethodNode, Map<AbstractInsnNode, SourceValue>>> SOURCE_CACHE =
+            ThreadLocal.withInitial(IdentityHashMap::new);
+
     private ValueResolver() {
+    }
+
+    public static void clearAnalysisCache() {
+        SOURCE_CACHE.get().clear();
+    }
+
+    public static void invalidateAnalysis(MethodNode method) {
+        SOURCE_CACHE.get().remove(method);
     }
 
     public static Arguments collectArguments(TransformContext context, MethodNode method, MethodInsnNode call, Type[] args) {
@@ -128,20 +151,142 @@ public final class ValueResolver implements Opcodes {
                                               VarInsnNode load,
                                               Type expected,
                                               int depth) {
-        for (AbstractInsnNode cursor = AsmHelper.previousReal(load); cursor != null; cursor = AsmHelper.previousReal(cursor)) {
-            if (cursor instanceof VarInsnNode store && store.var == load.var) {
-                if (isStoreForType(store.getOpcode(), expected)) {
-                    return readProducer(context, method, AsmHelper.previousReal(store), expected, depth + 1);
-                }
-                if (store.getOpcode() != load.getOpcode()) {
-                    return null;
-                }
+        for (AbstractInsnNode cursor = load.getPrevious(); cursor != null; cursor = cursor.getPrevious()) {
+            if (cursor instanceof LabelNode
+                    || cursor instanceof JumpInsnNode
+                    || cursor instanceof TableSwitchInsnNode
+                    || cursor instanceof LookupSwitchInsnNode) {
+                break;
             }
             if (cursor instanceof IincInsnNode iinc && iinc.var == load.var) {
                 return null;
             }
+            if (cursor instanceof VarInsnNode store
+                    && storeSize(store.getOpcode()) > 0
+                    && rangesOverlap(load.var, expected.getSize(),
+                    store.var, storeSize(store.getOpcode()))) {
+                if (store.var != load.var || !isStoreForType(store.getOpcode(), expected)) {
+                    return null;
+                }
+                return readProducer(context, method, AsmHelper.previousReal(store), expected, depth + 1);
+            }
         }
-        return null;
+        SourceValue source = sourceAt(method, load);
+        if (source != null && source.insns != null && source.insns.size() == 1) {
+            AbstractInsnNode producer = source.insns.iterator().next();
+            if (method.instructions.indexOf(producer) >= 0 && producer != load) {
+                if (producer instanceof VarInsnNode store
+                        && store.var == load.var
+                        && isStoreForType(store.getOpcode(), expected)) {
+                    producer = AsmHelper.previousReal(store);
+                }
+                Producer resolved = readProducer(context, method, producer, expected, depth + 1);
+                if (resolved != null && resolved.known()) {
+                    return resolved;
+                }
+            }
+        }
+        VarInsnNode uniqueStore = findUniqueNonParameterStore(method, load, expected);
+        return uniqueStore == null
+                ? null
+                : readProducer(context, method, AsmHelper.previousReal(uniqueStore), expected, depth + 1);
+    }
+
+    private static VarInsnNode findUniqueNonParameterStore(MethodNode method,
+                                                            VarInsnNode load,
+                                                            Type expected) {
+        if (isParameterSlot(method, load.var)) {
+            return null;
+        }
+        int expectedSize = expected.getSize();
+        VarInsnNode candidate = null;
+        int loadIndex = method.instructions.indexOf(load);
+        for (AbstractInsnNode insn : method.instructions.toArray()) {
+            if (insn instanceof IincInsnNode iinc
+                    && rangesOverlap(load.var, expectedSize, iinc.var, 1)) {
+                return null;
+            }
+            if (!(insn instanceof VarInsnNode variable)) {
+                continue;
+            }
+            int storeSize = storeSize(variable.getOpcode());
+            if (storeSize == 0
+                    || !rangesOverlap(load.var, expectedSize, variable.var, storeSize)) {
+                continue;
+            }
+            if (variable.var != load.var || !isStoreForType(variable.getOpcode(), expected)) {
+                return null;
+            }
+            if (candidate != null || method.instructions.indexOf(variable) >= loadIndex) {
+                return null;
+            }
+            candidate = variable;
+        }
+        return candidate;
+    }
+
+    private static boolean isParameterSlot(MethodNode method, int local) {
+        int cursor = (method.access & ACC_STATIC) == 0 ? 1 : 0;
+        if ((method.access & ACC_STATIC) == 0 && local == 0) {
+            return true;
+        }
+        for (Type argument : Type.getArgumentTypes(method.desc)) {
+            if (local >= cursor && local < cursor + argument.getSize()) {
+                return true;
+            }
+            cursor += argument.getSize();
+        }
+        return false;
+    }
+
+    private static int storeSize(int opcode) {
+        return switch (opcode) {
+            case ISTORE, FSTORE, ASTORE -> 1;
+            case LSTORE, DSTORE -> 2;
+            default -> 0;
+        };
+    }
+
+    private static boolean rangesOverlap(int firstStart, int firstSize, int secondStart, int secondSize) {
+        return firstStart < secondStart + secondSize && secondStart < firstStart + firstSize;
+    }
+
+    private static SourceValue sourceAt(MethodNode method, VarInsnNode load) {
+        Map<AbstractInsnNode, SourceValue> sources = SOURCE_CACHE.get().computeIfAbsent(
+                method, ValueResolver::analyzeLocalSources);
+        return sources.get(load);
+    }
+
+    private static Map<AbstractInsnNode, SourceValue> analyzeLocalSources(MethodNode method) {
+        Map<AbstractInsnNode, SourceValue> result = new IdentityHashMap<>();
+        try {
+            Analyzer<SourceValue> analyzer = new Analyzer<>(new ParameterAwareSourceInterpreter());
+            Frame<SourceValue>[] frames = analyzer.analyze("dev/nhcm/analysis/ValueOwner", method);
+            AbstractInsnNode[] insns = method.instructions.toArray();
+            for (int index = 0; index < insns.length; index++) {
+                if (!(insns[index] instanceof VarInsnNode variable)
+                        || frames[index] == null
+                        || variable.var >= frames[index].getLocals()) {
+                    continue;
+                }
+                result.put(variable, frames[index].getLocal(variable.var));
+            }
+        } catch (AnalyzerException | RuntimeException ignored) {
+            return Map.of();
+        }
+        return result;
+    }
+
+    private static final class ParameterAwareSourceInterpreter extends SourceInterpreter {
+        private ParameterAwareSourceInterpreter() {
+            super(ASM9);
+        }
+
+        @Override
+        public SourceValue newParameterValue(boolean isInstanceMethod, int local, Type type) {
+            int size = type == null ? 1 : type.getSize();
+            return new SourceValue(size, new InsnNode(NOP));
+        }
     }
 
     private static Optional<?> directConstant(AbstractInsnNode insn, Type type) {

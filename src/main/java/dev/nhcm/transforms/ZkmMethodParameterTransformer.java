@@ -424,38 +424,7 @@ public final class ZkmMethodParameterTransformer implements Transformer, Opcodes
                 break;
             }
         }
-        return findSingleAssignmentLocalProducer(context, method, load, type, depth + 1);
-    }
-
-    private static Producer findSingleAssignmentLocalProducer(TransformContext context,
-                                                             MethodNode method,
-                                                             VarInsnNode load,
-                                                             Type type,
-                                                             int depth) {
-        VarInsnNode candidate = null;
-        for (AbstractInsnNode insn : method.instructions.toArray()) {
-            if (insn == load) {
-                break;
-            }
-            if (insn instanceof IincInsnNode iinc && overlaps(load.var, type.getSize(), iinc.var, 1)) {
-                return null;
-            }
-            if (!(insn instanceof VarInsnNode var)) {
-                continue;
-            }
-            int size = storeSize(var.getOpcode());
-            if (size == 0 || !overlaps(load.var, type.getSize(), var.var, size)) {
-                continue;
-            }
-            if (var.var != load.var || !isStoreForType(var.getOpcode(), type) || candidate != null) {
-                return null;
-            }
-            candidate = var;
-        }
-        if (candidate == null) {
-            return null;
-        }
-        return readProducer(context, method, AsmHelper.previousReal(candidate), type, depth + 1);
+        return null;
     }
 
     private static Map<Integer, Object> filterZkmParameterConstants(MethodNode method, Map<Integer, Object> constants) {
@@ -466,11 +435,61 @@ public final class ZkmMethodParameterTransformer implements Transformer, Opcodes
             if (argIndex >= args.length || !isPrimitive(args[argIndex])) {
                 continue;
             }
+            if ((method.access & ACC_PRIVATE) == 0
+                    && !isDedicatedZkmKeyUse(method, args[argIndex], slots[argIndex])) {
+                continue;
+            }
             if (looksLikeZkmKeyUse(method, args[argIndex], slots[argIndex])) {
                 result.put(argIndex, constants.get(argIndex));
             }
         }
         return result;
+    }
+
+    private static boolean isDedicatedZkmKeyUse(MethodNode method, Type type, int slot) {
+        boolean sawLoad = false;
+        List<AbstractInsnNode> insns = AsmHelper.realInstructions(method);
+        for (int index = 0; index < insns.size(); index++) {
+            AbstractInsnNode insn = insns.get(index);
+            if (writesSlot(insn, slot, type.getSize())) {
+                return false;
+            }
+            if (!(insn instanceof VarInsnNode load)
+                    || load.var != slot
+                    || !isLoadForType(load.getOpcode(), type)) {
+                continue;
+            }
+            sawLoad = true;
+            boolean reachesZkmDecryptor = false;
+            for (int next = index + 1; next < insns.size() && next <= index + 14; next++) {
+                AbstractInsnNode candidate = insns.get(next);
+                if (candidate instanceof InvokeDynamicInsnNode indy
+                        && hasLongKeyArgument(Type.getArgumentTypes(indy.desc))) {
+                    reachesZkmDecryptor = true;
+                    break;
+                }
+                if (candidate instanceof MethodInsnNode call
+                        && isIntLongDecryptor(call.desc)) {
+                    reachesZkmDecryptor = true;
+                    break;
+                }
+            }
+            if (!reachesZkmDecryptor) {
+                return false;
+            }
+        }
+        return sawLoad;
+    }
+
+    private static boolean hasLongKeyArgument(Type[] args) {
+        return args.length > 0 && args[args.length - 1].getSort() == Type.LONG;
+    }
+
+    private static boolean isIntLongDecryptor(String desc) {
+        Type[] args = Type.getArgumentTypes(desc);
+        return args.length == 2
+                && args[0].getSort() == Type.INT
+                && args[1].getSort() == Type.LONG;
     }
 
     private static boolean looksLikeZkmKeyUse(MethodNode method, Type type, int slot) {

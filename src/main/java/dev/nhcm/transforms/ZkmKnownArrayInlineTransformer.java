@@ -41,9 +41,11 @@ public final class ZkmKnownArrayInlineTransformer implements Transformer, Opcode
                     if (context.isMethodExcluded(jarClass.node(), method)) {
                         continue;
                     }
-                    passChanges += replaceDirectStaticArrayLoads(context, usage, method);
+                    passChanges += replaceDirectStaticArrayLoads(
+                            context, usage, jarClass.node().name, method);
                     passChanges += replaceLocalStaticArrayLoads(context, usage, jarClass.node().name, method);
-                    passChanges += removeDeadStaticArrayLocalStores(context, method);
+                    passChanges += removeDeadStaticArrayLocalStores(
+                            context, jarClass.node().name, method);
                 }
             }
             total += passChanges;
@@ -53,12 +55,17 @@ public final class ZkmKnownArrayInlineTransformer implements Transformer, Opcode
 
     private static int replaceDirectStaticArrayLoads(TransformContext context,
                                                      ReferenceCounter.Usage usage,
+                                                     String currentOwner,
                                                      MethodNode method) {
+        if (method.name.equals("<clinit>")) {
+            return 0;
+        }
         int changes = 0;
         for (AbstractInsnNode insn : method.instructions.toArray()) {
             if (!(insn instanceof FieldInsnNode field)
                     || field.getOpcode() != GETSTATIC
                     || !field.desc.startsWith("[")
+                    || !field.owner.equals(currentOwner)
                     || !safeArrayField(context, usage, field.owner, field.name, field.desc)
                     || context.isFieldExcluded(field.owner, field.name, field.desc)) {
                 continue;
@@ -90,6 +97,9 @@ public final class ZkmKnownArrayInlineTransformer implements Transformer, Opcode
                                                     ReferenceCounter.Usage usage,
                                                     String owner,
                                                     MethodNode method) {
+        if (method.name.equals("<clinit>")) {
+            return 0;
+        }
         int changes = 0;
         AbstractInsnNode[] insns = method.instructions.toArray();
         Map<Integer, FieldRef> stableLocals = stableArrayLocals(context, usage, method);
@@ -174,7 +184,12 @@ public final class ZkmKnownArrayInlineTransformer implements Transformer, Opcode
         }).orElse(false);
     }
 
-    private static int removeDeadStaticArrayLocalStores(TransformContext context, MethodNode method) {
+    private static int removeDeadStaticArrayLocalStores(TransformContext context,
+                                                        String currentOwner,
+                                                        MethodNode method) {
+        if (method.name.equals("<clinit>")) {
+            return 0;
+        }
         int changes = 0;
         for (AbstractInsnNode insn : method.instructions.toArray()) {
             if (!(insn instanceof VarInsnNode store) || store.getOpcode() != ASTORE) {
@@ -184,6 +199,7 @@ public final class ZkmKnownArrayInlineTransformer implements Transformer, Opcode
             if (!(producer instanceof FieldInsnNode field)
                     || field.getOpcode() != GETSTATIC
                     || !field.desc.startsWith("[")
+                    || !field.owner.equals(currentOwner)
                     || context.isFieldExcluded(field.owner, field.name, field.desc)
                     || hasLoadOfLocal(method, store.var)) {
                 continue;

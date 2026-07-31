@@ -14,7 +14,9 @@ import dev.nhcm.transforms.StaticConstantPromoteTransformer;
 import dev.nhcm.transforms.StaticFieldInlinerTransformer;
 import dev.nhcm.transforms.StaticInitializerRebuildTransformer;
 import dev.nhcm.transforms.ZkmAccessorCleanupTransformer;
+import dev.nhcm.transforms.ZkmControlFieldTransformer;
 import dev.nhcm.transforms.ZkmDeepFixpointTransformer;
+import dev.nhcm.transforms.ZkmEnhancedIndyTransformer;
 import dev.nhcm.transforms.ZkmExceptionTrapCleanupTransformer;
 import dev.nhcm.transforms.ZkmFlowTransformer;
 import dev.nhcm.transforms.ZkmKnownArrayInlineTransformer;
@@ -24,7 +26,9 @@ import dev.nhcm.transforms.ZkmMetadataRepairTransformer;
 import dev.nhcm.transforms.ZkmNumberTransformer;
 import dev.nhcm.transforms.ZkmStaticTailPruneTransformer;
 import dev.nhcm.transforms.ZkmStaticScalarTailTransformer;
+import dev.nhcm.transforms.ZkmStaticPrimitiveArrayTransformer;
 import dev.nhcm.transforms.ZkmStringTransformer;
+import dev.nhcm.transforms.ZkmXorKeyPropagationTransformer;
 import dev.nhcm.util.ConsoleStyle;
 
 import java.io.IOException;
@@ -35,7 +39,7 @@ import java.util.List;
 
 public class DeZKM
 {
-    public static final String VERSION = "0.5.0";
+    public static final String VERSION = "0.6.0";
 
     public static void main(String[] args)
     {
@@ -145,7 +149,12 @@ public class DeZKM
                 .add(new ZkmKnownArrayInlineTransformer())
                 .add(new ZkmAccessorCleanupTransformer())
                 .add(new ZkmInlineFixpointTransformer())
+                .add(new ZkmXorKeyPropagationTransformer())
                 .add(options.decryptStrings ? new ZkmStringTransformer() : null)
+                .add(options.decryptStrings || options.decryptNumbers ? new ZkmEnhancedIndyTransformer() : null)
+                .add(new PeepholeCleanupTransformer())
+                .add(options.analyzeInvokeDynamic ? new InvokeDynamicReferenceTransformer() : null)
+                .add(options.cleanFlow ? new ZkmControlFieldTransformer() : null)
                 .add(options.decryptStrings ? new ZkmStaticTailPruneTransformer() : null)
                 .add(new ZkmKnownArrayInlineTransformer())
                 .add(new ZkmAccessorCleanupTransformer())
@@ -157,6 +166,8 @@ public class DeZKM
                 .add(new PeepholeCleanupTransformer())
                 .add(options.decryptNumbers ? new ZkmNumberTransformer() : null)
                 .add(options.decryptNumbers ? new ZkmStaticScalarTailTransformer() : null)
+                .add(options.decryptNumbers ? new ZkmStaticPrimitiveArrayTransformer() : null)
+                .add(options.decryptStrings || options.decryptNumbers ? new ZkmEnhancedIndyTransformer() : null)
                 .add(new ZkmKnownArrayInlineTransformer())
                 .add(options.decryptNumbers ? new ZkmInlineFixpointTransformer(4) : null)
                 .add(new StaticFieldInlinerTransformer())
@@ -248,7 +259,7 @@ public class DeZKM
     }
 
     private static String describeOptions(Options options) {
-        return "executeLongDecrypters=" + options.executeLongDecrypters
+        return "executeIsolatedCode=" + options.executeIsolatedCode
                 + ", cleanFlow=" + options.cleanFlow
                 + ", decryptStrings=" + options.decryptStrings
                 + ", decryptNumbers=" + options.decryptNumbers
@@ -272,7 +283,7 @@ public class DeZKM
             String arg = args[i];
             switch (arg)
             {
-                case "--no-execute" -> options.executeLongDecrypters = false;
+                case "--no-execute" -> options.executeIsolatedCode = false;
                 case "--no-flow" -> options.cleanFlow = false;
                 case "--no-strings" -> options.decryptStrings = false;
                 case "--no-numbers" -> options.decryptNumbers = false;
@@ -354,7 +365,7 @@ public class DeZKM
         System.out.println("  java -jar DeZKM-" + VERSION + ".jar <input.jar> [output.jar] [options]");
         System.out.println();
         System.out.println(ConsoleStyle.strong("Core options:"));
-        System.out.println("  --no-execute          Do not load/execute original classes for long MPC decryption");
+        System.out.println("  --no-execute          Disable isolated JVM evaluation for MPC and static arrays");
         System.out.println("  --no-flow             Skip ZKM flow cleanup");
         System.out.println("  --no-strings          Skip string decryption");
         System.out.println("  --no-numbers          Skip primitive/number decryption");

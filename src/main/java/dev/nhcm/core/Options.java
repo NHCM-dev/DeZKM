@@ -7,7 +7,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 public final class Options {
-    public boolean executeLongDecrypters = true;
+    public boolean executeIsolatedCode = true;
     public boolean cleanFlow = true;
     public boolean decryptStrings = true;
     public boolean decryptNumbers = true;

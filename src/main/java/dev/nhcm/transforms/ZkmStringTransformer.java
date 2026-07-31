@@ -1,5 +1,6 @@
 package dev.nhcm.transforms;
 
+import dev.nhcm.analysis.BytecodeValidator;
 import dev.nhcm.core.JarClass;
 import dev.nhcm.core.TransformContext;
 import dev.nhcm.core.Transformer;
@@ -27,6 +28,7 @@ public final class ZkmStringTransformer implements Transformer, Opcodes {
 
     @Override
     public int transform(TransformContext context) {
+        ValueResolver.clearAnalysisCache();
         int legacyJsr = replaceLegacyJsrStringAssignments(context);
         int interpreted = interpretStaticInitializers(context);
         int inlinePools = extractInlineXorPools(context);
@@ -412,6 +414,7 @@ public final class ZkmStringTransformer implements Transformer, Opcodes {
 
             changes += recordInlineStringPoolFields(context, clinit, pool);
             changes += replaceLocalStringPoolLoads(clinit, pool);
+            changes += removeDecodedLocalPool(context, jarClass.node(), clinit, pool.size());
 
             for (int i = 0; i < insns.size(); i++) {
                 if (insns.get(i).getOpcode() != AALOAD) {
@@ -435,6 +438,181 @@ public final class ZkmStringTransformer implements Transformer, Opcodes {
             }
         }
         return changes;
+    }
+
+    private static int removeDecodedLocalPool(TransformContext context,
+                                              ClassNode owner,
+                                              MethodNode clinit,
+                                              int poolSize) {
+        List<Integer> locals = findStringPoolLocals(clinit, poolSize);
+        if (locals.size() != 1) {
+            return 0;
+        }
+        int local = locals.get(0);
+        AbstractInsnNode array = null;
+        for (AbstractInsnNode insn : clinit.instructions.toArray()) {
+            if (insn instanceof TypeInsnNode type
+                    && type.getOpcode() == ANEWARRAY
+                    && type.desc.equals("java/lang/String")
+                    && AsmHelper.intValue(AsmHelper.previousReal(type)).orElse(-1) == poolSize
+                    && AsmHelper.nextReal(type) instanceof VarInsnNode store
+                    && store.getOpcode() == ASTORE
+                    && store.var == local) {
+                array = type;
+                break;
+            }
+        }
+        if (array == null) {
+            return 0;
+        }
+
+        AbstractInsnNode start = AsmHelper.previousReal(array);
+        Map<AbstractInsnNode, Integer> indexes = instructionIndexes(clinit);
+        TableSwitchInsnNode dispatch = null;
+        for (AbstractInsnNode insn = array.getNext(); insn != null; insn = insn.getNext()) {
+            if (!(insn instanceof TableSwitchInsnNode table)) {
+                continue;
+            }
+            int tableIndex = indexes.getOrDefault(table, -1);
+            boolean backwardTarget = indexes.getOrDefault(table.dflt, Integer.MAX_VALUE) < tableIndex;
+            for (LabelNode label : table.labels) {
+                backwardTarget |= indexes.getOrDefault(label, Integer.MAX_VALUE) < tableIndex;
+            }
+            if (backwardTarget) {
+                dispatch = table;
+                break;
+            }
+        }
+        if (dispatch == null) {
+            return 0;
+        }
+
+        int dispatchIndex = indexes.get(dispatch);
+        LabelNode boundary = null;
+        int boundaryIndex = Integer.MAX_VALUE;
+        for (AbstractInsnNode insn = start; insn != dispatch; insn = insn.getNext()) {
+            if (insn instanceof JumpInsnNode jump && jump.getOpcode() == GOTO) {
+                int targetIndex = indexes.getOrDefault(jump.label, -1);
+                if (targetIndex > dispatchIndex && targetIndex < boundaryIndex) {
+                    boundary = jump.label;
+                    boundaryIndex = targetIndex;
+                }
+            }
+        }
+        if (boundary == null
+                || hasLocalLoadFrom(boundary, local)
+                || hasEntryIntoRange(clinit, start, boundary, indexes)
+                || hasCrossingTryCatch(clinit, start, boundary, indexes)) {
+            return 0;
+        }
+
+        int methodIndex = owner.methods.indexOf(clinit);
+        MethodNode backup = copyMethod(clinit);
+        AbstractInsnNode cursor = start;
+        while (cursor != null && cursor != boundary) {
+            AbstractInsnNode next = cursor.getNext();
+            clinit.instructions.remove(cursor);
+            cursor = next;
+        }
+        if (!BytecodeValidator.validate(owner).isEmpty()) {
+            owner.methods.set(methodIndex, backup);
+            if (context.options().debug) {
+                context.log().debug("decoded string-pool cleanup rolled back " + owner.name);
+            }
+            return 0;
+        }
+        return 1;
+    }
+
+    private static boolean hasLocalLoadFrom(AbstractInsnNode start, int local) {
+        for (AbstractInsnNode insn = start; insn != null; insn = insn.getNext()) {
+            if (insn instanceof VarInsnNode load
+                    && load.getOpcode() == ALOAD
+                    && load.var == local) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasEntryIntoRange(MethodNode method,
+                                             AbstractInsnNode start,
+                                             AbstractInsnNode end,
+                                             Map<AbstractInsnNode, Integer> indexes) {
+        int startIndex = indexes.get(start);
+        int endIndex = indexes.get(end);
+        for (AbstractInsnNode insn : method.instructions.toArray()) {
+            int sourceIndex = indexes.get(insn);
+            if (sourceIndex >= startIndex && sourceIndex < endIndex) {
+                continue;
+            }
+            if (insn instanceof JumpInsnNode jump
+                    && isInside(jump.label, startIndex, endIndex, indexes)) {
+                return true;
+            }
+            if (insn instanceof TableSwitchInsnNode table) {
+                if (isInside(table.dflt, startIndex, endIndex, indexes)) {
+                    return true;
+                }
+                for (LabelNode label : table.labels) {
+                    if (isInside(label, startIndex, endIndex, indexes)) {
+                        return true;
+                    }
+                }
+            }
+            if (insn instanceof LookupSwitchInsnNode lookup) {
+                if (isInside(lookup.dflt, startIndex, endIndex, indexes)) {
+                    return true;
+                }
+                for (LabelNode label : lookup.labels) {
+                    if (isInside(label, startIndex, endIndex, indexes)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasCrossingTryCatch(MethodNode method,
+                                               AbstractInsnNode start,
+                                               AbstractInsnNode end,
+                                               Map<AbstractInsnNode, Integer> indexes) {
+        int startIndex = indexes.get(start);
+        int endIndex = indexes.get(end);
+        for (TryCatchBlockNode block : method.tryCatchBlocks) {
+            boolean blockStart = isInside(block.start, startIndex, endIndex, indexes);
+            boolean blockEnd = isInside(block.end, startIndex, endIndex, indexes);
+            boolean handler = isInside(block.handler, startIndex, endIndex, indexes);
+            if (blockStart || blockEnd || handler) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isInside(AbstractInsnNode insn,
+                                    int start,
+                                    int end,
+                                    Map<AbstractInsnNode, Integer> indexes) {
+        int index = indexes.getOrDefault(insn, -1);
+        return index >= start && index < end;
+    }
+
+    private static Map<AbstractInsnNode, Integer> instructionIndexes(MethodNode method) {
+        Map<AbstractInsnNode, Integer> indexes = new HashMap<>();
+        int index = 0;
+        for (AbstractInsnNode insn = method.instructions.getFirst(); insn != null; insn = insn.getNext()) {
+            indexes.put(insn, index++);
+        }
+        return indexes;
+    }
+
+    private static MethodNode copyMethod(MethodNode method) {
+        MethodNode copy = new MethodNode(ASM9, method.access, method.name, method.desc,
+                method.signature, method.exceptions == null ? null : method.exceptions.toArray(String[]::new));
+        method.accept(copy);
+        return copy;
     }
 
     private static List<String> strictEnumPool(List<List<String>> candidates,
@@ -822,25 +1000,43 @@ public final class ZkmStringTransformer implements Transformer, Opcodes {
             if (!(insns.get(i) instanceof LdcInsnNode ldc) || !(ldc.cst instanceof String encrypted)) {
                 continue;
             }
-            if (!hasMethodAfter(insns, i, "javax/crypto/Cipher", "doFinal", "([B)[B", 120)) {
+            if (!hasDesDecryptAfter(insns, i, 180)) {
                 continue;
             }
-            FieldInsnNode put = findPutstaticAfter(insns, i, "[Ljava/lang/String;", 120);
+            FieldInsnNode put = findPutstaticAfter(insns, i, "[Ljava/lang/String;", 2_400);
             if (put == null) {
                 continue;
             }
             if (context.isFieldExcluded(put.owner, put.name, put.desc)) {
                 continue;
             }
-            Integer offset = findInitialStringOffset(insns, i);
-            Integer size = findPreviousArraySize(insns, i, ANEWARRAY);
+            if (context.knownValues().getStatic(put.owner, put.name, put.desc).isPresent()) {
+                continue;
+            }
+            Integer size = findStringArraySizeForPut(insns, put);
+            if (size == null) {
+                size = findPreviousArraySize(insns, i, ANEWARRAY);
+            }
             Long key = findLastLongLocalValue(insns, longLocals, i);
-            if (offset == null || size == null || key == null) {
+            if (size == null || key == null) {
                 continue;
             }
 
             try {
-                List<String> segments = ZkmAlgorithms.splitStringPool(encrypted, offset);
+                List<String> segments = new ArrayList<>();
+                int end = insns.indexOf(put);
+                for (int blob = i; blob >= 0 && blob < end; blob++) {
+                    if (!(insns.get(blob) instanceof LdcInsnNode blobLdc)
+                            || !(blobLdc.cst instanceof String blobString)
+                            || blobString.length() < 8
+                            || !hasDesDecryptAfter(insns, blob, 180)) {
+                        continue;
+                    }
+                    Integer offset = findInitialStringOffset(insns, blob);
+                    if (offset != null) {
+                        segments.addAll(ZkmAlgorithms.splitStringPool(blobString, offset));
+                    }
+                }
                 if (segments.size() < size) {
                     continue;
                 }
@@ -987,6 +1183,7 @@ public final class ZkmStringTransformer implements Transformer, Opcodes {
         Map<String, DesStringMethod> stringMethods = new HashMap<>();
         Map<String, DesIntMethod> intMethods = new HashMap<>();
         Map<String, IntIntXorStringMethod> intIntMethods = new HashMap<>();
+        Set<String> interpreterMethods = findProvenZkmInterpreterMethods(context);
         for (JarClass jarClass : context.classes()) {
             if (context.isClassExcluded(jarClass)) {
                 continue;
@@ -995,13 +1192,27 @@ public final class ZkmStringTransformer implements Transformer, Opcodes {
                 if (context.isMethodExcluded(jarClass.node(), method)) {
                     continue;
                 }
-                detectDesStringMethod(method).ifPresent(info -> stringMethods.put(methodKey(jarClass.node().name, method), info));
-                detectDesIntMethod(method).ifPresent(info -> intMethods.put(methodKey(jarClass.node().name, method), info));
-                detectIntIntXorStringMethod(method).ifPresent(info -> intIntMethods.put(methodKey(jarClass.node().name, method), info));
+                detectDesStringMethod(method).ifPresent(info -> {
+                    stringMethods.put(methodKey(jarClass.node().name, method), info);
+                    context.markZkmArtifactMethod(jarClass.node().name, method);
+                });
+                detectDesIntMethod(method).ifPresent(info -> {
+                    intMethods.put(methodKey(jarClass.node().name, method), info);
+                    context.markZkmArtifactMethod(jarClass.node().name, method);
+                });
+                detectIntIntXorStringMethod(method).ifPresent(info -> {
+                    intIntMethods.put(methodKey(jarClass.node().name, method), info);
+                    context.markZkmArtifactMethod(jarClass.node().name, method);
+                });
             }
         }
 
         int changes = 0;
+        int helperSites = 0;
+        int helperSuccesses = 0;
+        int helperDynamicArguments = 0;
+        int helperExecutionFailures = 0;
+        List<String> helperExamples = new ArrayList<>();
         ConstantInterpreter interpreter = new ConstantInterpreter(context, 200_000);
         for (JarClass jarClass : context.classes()) {
             if (context.isClassExcluded(jarClass)) {
@@ -1020,8 +1231,18 @@ public final class ZkmStringTransformer implements Transformer, Opcodes {
                     }
                     Type[] args = Type.getArgumentTypes(call.desc);
                     Type ret = Type.getReturnType(call.desc);
+                    String callKey = methodKey(call.owner, call.name, call.desc);
+                    boolean interpreterMethod = interpreterMethods.contains(callKey);
+                    if (interpreterMethod) {
+                        helperSites++;
+                    }
                     ArgumentConstants constants = collectArgumentConstants(context, method, call, args);
                     if (constants == null) {
+                        if (interpreterMethod) {
+                            helperDynamicArguments++;
+                            addExample(helperExamples, "dynamic " + jarClass.node().name + "."
+                                    + method.name + method.desc + " -> " + callKey);
+                        }
                         continue;
                     }
 
@@ -1051,29 +1272,199 @@ public final class ZkmStringTransformer implements Transformer, Opcodes {
                         }
                     }
 
-                    if (value == null && canInlineReturn(ret)) {
+                    if (value == null
+                            && interpreterMethod
+                            && canInlineReturn(ret)) {
                         Optional<MethodNode> target = context.findMethod(call.owner, call.name, call.desc);
-                          if (target.isPresent() && target.get().instructions.size() < 4_000) {
+                        if (target.isPresent()) {
                             ClassNode targetOwner = context.findClass(call.owner).orElse(jarClass.node());
-                            ConstantInterpreter.Result result = interpreter.executeMethod(targetOwner, target.get(), constants.values);
+                            ConstantInterpreter.Result result = interpreter.executeMethod(
+                                    targetOwner, target.get(), constants.values);
                             if (result.completed && result.returnValue != null && canInline(result.returnValue)) {
                                 value = result.returnValue;
+                                helperSuccesses++;
+                            } else {
+                                helperExecutionFailures++;
+                                addExample(helperExamples, "incomplete " + jarClass.node().name + "."
+                                        + method.name + method.desc + " -> " + callKey);
                             }
+                        } else {
+                            helperExecutionFailures++;
+                            addExample(helperExamples, "missing-target " + jarClass.node().name + "."
+                                    + method.name + method.desc + " -> " + callKey);
                         }
                     }
 
                     if (value != null && canInline(value)) {
-                        InsnList replacement = new InsnList();
-                        replacement.add(AsmHelper.pushConstant(value));
-                        AbstractInsnNode first = constants.firstInsn == null ? call : constants.firstInsn;
-                        method.instructions.insertBefore(first, replacement);
-                        AsmHelper.removeInclusive(method.instructions, first, call);
+                        replaceStaticCallPreservingArguments(method, call, args, value);
+                        ValueResolver.invalidateAnalysis(method);
                         changes++;
                     }
                 }
             }
         }
+        if (context.options().debug && helperSites > 0) {
+            context.log().debug("ZKM constant helper calls: successful=" + helperSuccesses
+                    + ", dynamic=" + helperDynamicArguments
+                    + ", execution-failed=" + helperExecutionFailures
+                    + ", observed=" + helperSites
+                    + (helperExamples.isEmpty() ? "" : "; examples=" + String.join(" | ", helperExamples)));
+        }
         return changes;
+    }
+
+    private static Integer findStringArraySizeForPut(List<AbstractInsnNode> insns, FieldInsnNode put) {
+        int putIndex = insns.indexOf(put);
+        if (putIndex <= 0
+                || !(insns.get(putIndex - 1) instanceof VarInsnNode load)
+                || load.getOpcode() != ALOAD) {
+            return null;
+        }
+        for (int i = putIndex - 2; i > 0; i--) {
+            if (!(insns.get(i) instanceof TypeInsnNode array)
+                    || array.getOpcode() != ANEWARRAY
+                    || !array.desc.equals("java/lang/String")
+                    || i + 1 >= insns.size()
+                    || !(insns.get(i + 1) instanceof VarInsnNode store)
+                    || store.getOpcode() != ASTORE
+                    || store.var != load.var) {
+                continue;
+            }
+            return AsmHelper.intValue(insns.get(i - 1)).orElse(null);
+        }
+        return null;
+    }
+
+    private static void addExample(List<String> examples, String value) {
+        if (examples.size() < 12) {
+            examples.add(value);
+        }
+    }
+
+    private static Set<String> findProvenZkmInterpreterMethods(TransformContext context) {
+        Set<String> result = new HashSet<>();
+        Map<String, HelperEvidence> candidates = new HashMap<>();
+        for (JarClass jarClass : context.classes()) {
+            if (context.isClassExcluded(jarClass)) {
+                continue;
+            }
+            ClassNode owner = jarClass.node();
+            boolean hasStaticArray = owner.fields.stream().anyMatch(field ->
+                    (field.access & ACC_STATIC) != 0 && field.desc.startsWith("["));
+            if (!hasStaticArray) {
+                continue;
+            }
+            for (MethodNode method : owner.methods) {
+                if (context.isMethodExcluded(owner, method)
+                        || (method.access & (ACC_PRIVATE | ACC_STATIC)) != (ACC_PRIVATE | ACC_STATIC)
+                        || (method.access & (ACC_ABSTRACT | ACC_NATIVE | ACC_SYNCHRONIZED)) != 0
+                        || Type.getReturnType(method.desc).getSort() == Type.VOID
+                        || method.instructions.size() >= 4_000) {
+                    continue;
+                }
+                HelperEvidence evidence = inspectHelperEvidence(owner.name, method);
+                if (evidence.safe && evidence.ownStaticArrayReads > 0) {
+                    String key = methodKey(owner.name, method);
+                    candidates.put(key, evidence);
+                    if (evidence.cryptoMarker
+                            || evidence.largeSwitch
+                            || evidence.arrayOperations >= 3 && evidence.bitOperations >= 4) {
+                        result.add(key);
+                    }
+                }
+            }
+        }
+
+        boolean changed;
+        do {
+            changed = false;
+            for (Map.Entry<String, HelperEvidence> entry : candidates.entrySet()) {
+                if (!result.contains(entry.getKey())
+                        && entry.getValue().calledMethods.stream().anyMatch(result::contains)) {
+                    changed |= result.add(entry.getKey());
+                }
+            }
+        } while (changed);
+
+        if (context.options().debug && !result.isEmpty()) {
+            context.log().debug("Proved " + result.size()
+                    + " side-effect-contained ZKM constant helper methods.");
+        }
+        for (JarClass jarClass : context.classes()) {
+            for (MethodNode method : jarClass.node().methods) {
+                if (result.contains(methodKey(jarClass.node().name, method))) {
+                    context.markZkmArtifactMethod(jarClass.node().name, method);
+                }
+            }
+        }
+        return result;
+    }
+
+    private static HelperEvidence inspectHelperEvidence(String owner, MethodNode method) {
+        int ownStaticArrayReads = 0;
+        int arrayOperations = 0;
+        int bitOperations = 0;
+        boolean largeSwitch = false;
+        boolean cryptoMarker = false;
+        boolean safe = true;
+        Set<String> calledMethods = new HashSet<>();
+        for (AbstractInsnNode insn : method.instructions.toArray()) {
+            int opcode = insn.getOpcode();
+            if (insn instanceof FieldInsnNode field) {
+                if (field.getOpcode() == GETSTATIC
+                        && field.owner.equals(owner)
+                        && field.desc.startsWith("[")) {
+                    ownStaticArrayReads++;
+                } else if (field.getOpcode() == PUTFIELD
+                        || field.getOpcode() == PUTSTATIC && !field.owner.equals(owner)) {
+                    safe = false;
+                }
+            } else if (insn instanceof MethodInsnNode call) {
+                if (isDangerousInterpreterCall(call.owner)) {
+                    safe = false;
+                }
+                calledMethods.add(methodKey(call.owner, call.name, call.desc));
+            } else if (insn instanceof InvokeDynamicInsnNode
+                    || opcode == MONITORENTER
+                    || opcode == MONITOREXIT) {
+                safe = false;
+            } else if (insn instanceof TableSwitchInsnNode table) {
+                largeSwitch |= table.labels.size() >= 16;
+            } else if (insn instanceof LookupSwitchInsnNode lookup) {
+                largeSwitch |= lookup.labels.size() >= 16;
+            } else if (insn instanceof LdcInsnNode ldc
+                    && ldc.cst instanceof String string
+                    && (string.startsWith("DES/")
+                    || string.equals("ISO-8859-1"))) {
+                cryptoMarker = true;
+            }
+            if (opcode >= IALOAD && opcode <= SALOAD || opcode >= IASTORE && opcode <= SASTORE) {
+                arrayOperations++;
+            }
+            if (opcode == IXOR || opcode == LXOR
+                    || opcode == IAND || opcode == LAND
+                    || opcode == IOR || opcode == LOR
+                    || opcode == ISHL || opcode == LSHL
+                    || opcode == ISHR || opcode == LSHR
+                    || opcode == IUSHR || opcode == LUSHR) {
+                bitOperations++;
+            }
+        }
+        return new HelperEvidence(safe, ownStaticArrayReads, arrayOperations, bitOperations,
+                largeSwitch, cryptoMarker, calledMethods);
+    }
+
+    private static boolean isDangerousInterpreterCall(String owner) {
+        return owner.startsWith("java/io/")
+                || owner.startsWith("java/net/")
+                || owner.startsWith("java/nio/file/")
+                || owner.startsWith("java/lang/reflect/")
+                || owner.startsWith("java/util/concurrent/")
+                || owner.equals("java/lang/Runtime")
+                || owner.equals("java/lang/ProcessBuilder")
+                || owner.equals("java/lang/Thread")
+                || owner.equals("java/lang/System")
+                || owner.equals("java/lang/ClassLoader");
     }
 
     private Optional<IntIntXorStringMethod> detectIntIntXorStringMethod(MethodNode method) {
@@ -1199,14 +1590,28 @@ public final class ZkmStringTransformer implements Transformer, Opcodes {
 
     private static ArgumentConstants collectArgumentConstants(TransformContext context, MethodNode method, MethodInsnNode call, Type[] args) {
         ValueResolver.Arguments arguments = ValueResolver.collectArguments(context, method, call, args);
-        return arguments == null ? null : new ArgumentConstants(arguments.firstInsn(), arguments.values());
+        return arguments == null ? null : new ArgumentConstants(arguments.values());
     }
 
     private static boolean canInlineReturn(Type ret) {
         return switch (ret.getSort()) {
-            case Type.BOOLEAN, Type.BYTE, Type.CHAR, Type.SHORT, Type.INT, Type.LONG, Type.FLOAT, Type.DOUBLE, Type.OBJECT -> true;
+            case Type.BOOLEAN, Type.BYTE, Type.CHAR, Type.SHORT, Type.INT,
+                    Type.LONG, Type.FLOAT, Type.DOUBLE, Type.OBJECT -> true;
             default -> false;
         };
+    }
+
+    private static void replaceStaticCallPreservingArguments(MethodNode method,
+                                                              MethodInsnNode call,
+                                                              Type[] argumentTypes,
+                                                              Object value) {
+        InsnList replacement = new InsnList();
+        for (int index = argumentTypes.length - 1; index >= 0; index--) {
+            replacement.add(new InsnNode(argumentTypes[index].getSize() == 2 ? POP2 : POP));
+        }
+        replacement.add(AsmHelper.pushConstant(value));
+        method.instructions.insertBefore(call, replacement);
+        method.instructions.remove(call);
     }
 
     private static Object getArrayValue(Object array, int index, int opcode) {
@@ -1267,6 +1672,32 @@ public final class ZkmStringTransformer implements Transformer, Opcodes {
         return false;
     }
 
+    private static boolean hasDesDecryptAfter(List<AbstractInsnNode> insns, int index, int max) {
+        if (hasMethodAfter(insns, index, "javax/crypto/Cipher", "doFinal", "([B)[B", max)) {
+            return true;
+        }
+        for (int i = index + 1; i < insns.size() && i <= index + 40; i++) {
+            if (!(insns.get(i) instanceof JumpInsnNode jump) || jump.getOpcode() != JSR) {
+                continue;
+            }
+            AbstractInsnNode cursor = AsmHelper.nextReal(jump.label);
+            int scanned = 0;
+            while (cursor != null && scanned++ < 500) {
+                if (cursor instanceof MethodInsnNode call
+                        && call.owner.equals("javax/crypto/Cipher")
+                        && call.name.equals("doFinal")
+                        && call.desc.equals("([B)[B")) {
+                    return true;
+                }
+                if (cursor.getOpcode() == RET || cursor.getOpcode() == RETURN || cursor.getOpcode() == ATHROW) {
+                    break;
+                }
+                cursor = AsmHelper.nextReal(cursor);
+            }
+        }
+        return false;
+    }
+
     private static boolean hasMethodBetween(List<AbstractInsnNode> insns, int start, int end, String owner, String name, String desc) {
         for (int i = Math.max(0, start); i >= 0 && i < end && i < insns.size(); i++) {
             if (insns.get(i) instanceof MethodInsnNode method
@@ -1311,13 +1742,30 @@ public final class ZkmStringTransformer implements Transformer, Opcodes {
         return null;
     }
 
-    private static Integer findInlineXorKey(List<AbstractInsnNode> insns, int index) {
-        for (int i = index + 1; i < insns.size() && i <= index + 45; i++) {
-            Optional<Integer> value = AsmHelper.intValue(insns.get(i));
-            if (value.isPresent()
-                    && i + 1 < insns.size()
-                    && insns.get(i + 1) instanceof IincInsnNode) {
-                return value.get();
+    static Integer findInlineXorKey(List<AbstractInsnNode> insns, int index) {
+        boolean readingCharacter = false;
+        int xorCount = 0;
+        Integer optionalKey = null;
+        for (int i = index + 1; i < insns.size() && i <= index + 220; i++) {
+            AbstractInsnNode insn = insns.get(i);
+            if (!readingCharacter) {
+                if (insn.getOpcode() == CALOAD) {
+                    readingCharacter = true;
+                }
+                continue;
+            }
+            if (insn.getOpcode() == CASTORE) {
+                if (xorCount == 1) {
+                    return 0;
+                }
+                return xorCount == 2 ? optionalKey : null;
+            }
+            if (insn.getOpcode() != IXOR) {
+                continue;
+            }
+            xorCount++;
+            if (xorCount == 2) {
+                optionalKey = AsmHelper.intValue(i > 0 ? insns.get(i - 1) : null).orElse(null);
             }
         }
         return null;
@@ -1406,13 +1854,20 @@ public final class ZkmStringTransformer implements Transformer, Opcodes {
     }
 
     private static final class ArgumentConstants {
-        final AbstractInsnNode firstInsn;
         final Object[] values;
 
-        ArgumentConstants(AbstractInsnNode firstInsn, Object[] values) {
-            this.firstInsn = firstInsn;
+        ArgumentConstants(Object[] values) {
             this.values = values;
         }
+    }
+
+    private record HelperEvidence(boolean safe,
+                                  int ownStaticArrayReads,
+                                  int arrayOperations,
+                                  int bitOperations,
+                                  boolean largeSwitch,
+                                  boolean cryptoMarker,
+                                  Set<String> calledMethods) {
     }
 
     private record ArrayLocal(int var, int size) {

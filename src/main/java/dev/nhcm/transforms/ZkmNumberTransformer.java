@@ -40,12 +40,12 @@ public final class ZkmNumberTransformer implements Transformer, Opcodes {
         if (!context.options().decryptNumbers) {
             return 0;
         }
+        ValueResolver.clearAnalysisCache();
 
         int changes = interpretStaticInitializers(context);
         Map<String, CachedNumberMethod> cachedMethods = detectCachedNumberMethods(context);
         Map<String, SimpleCachedNumberMethod> simpleMethods = detectSimpleCachedNumberMethods(context);
         simpleMethods.keySet().removeAll(cachedMethods.keySet());
-        ConstantInterpreter interpreter = new ConstantInterpreter(context, 30_000);
         for (JarClass jarClass : context.classes()) {
             if (context.isClassExcluded(jarClass)) {
                 continue;
@@ -86,26 +86,12 @@ public final class ZkmNumberTransformer implements Transformer, Opcodes {
                         value = simple.decrypt(context, first.intValue(), key.longValue());
                     }
                     if (value != null && canInline(value)) {
-                        replaceCall(method, call, constants, value);
+                        replaceCall(method, call, args, value);
+                        ValueResolver.invalidateAnalysis(method);
                         changes++;
                         continue;
                     }
 
-                    Optional<MethodNode> target = context.findMethod(call.owner, call.name, call.desc);
-                    if (target.isEmpty() || target.get().instructions.size() > 900) {
-                        continue;
-                    }
-
-                    ConstantInterpreter.Result result = interpreter.executeMethod(
-                            context.findClass(call.owner).orElse(jarClass.node()),
-                            target.get(),
-                            constants.values);
-                    if (!result.completed || result.returnValue == null || !canInline(result.returnValue)) {
-                        continue;
-                    }
-
-                    replaceCall(method, call, constants, result.returnValue);
-                    changes++;
                 }
             }
         }
@@ -128,6 +114,7 @@ public final class ZkmNumberTransformer implements Transformer, Opcodes {
                 SimpleCachedNumberMethod detected = detectSimpleCachedNumberMethod(method);
                 if (detected != null) {
                     result.put(methodKey(jarClass.node().name, method), detected);
+                    context.markZkmArtifactMethod(jarClass.node().name, method);
                 }
             }
         }
@@ -228,6 +215,7 @@ public final class ZkmNumberTransformer implements Transformer, Opcodes {
                 CachedNumberMethod cached = detectCachedNumberMethod(owner, method);
                 if (cached != null) {
                     result.put(methodKey(owner.name, method), cached);
+                    context.markZkmArtifactMethod(owner.name, method);
                 }
             }
         }
@@ -319,20 +307,18 @@ public final class ZkmNumberTransformer implements Transformer, Opcodes {
         return iload0 && lload1 && mask && land && l2i && firstXor;
     }
 
-    private static void replaceCall(MethodNode method, MethodInsnNode call, ArgumentConstants constants, Object value) {
-        if (!constants.separatedProducers.isEmpty()) {
-            method.instructions.insertBefore(call, AsmHelper.pushConstant(value));
-            for (AbstractInsnNode producer : constants.separatedProducers) {
-                method.instructions.remove(producer);
-            }
-            method.instructions.remove(call);
-            return;
-        }
-        AbstractInsnNode first = constants.firstInsn == null ? call : constants.firstInsn;
+    private static void replaceCall(MethodNode method,
+                                    MethodInsnNode call,
+                                    Type[] argumentTypes,
+                                    Object value) {
         InsnList replacement = new InsnList();
+        for (int index = argumentTypes.length - 1; index >= 0; index--) {
+            replacement.add(new org.objectweb.asm.tree.InsnNode(
+                    argumentTypes[index].getSize() == 2 ? POP2 : POP));
+        }
         replacement.add(AsmHelper.pushConstant(value));
-        method.instructions.insertBefore(first, replacement);
-        AsmHelper.removeInclusive(method.instructions, first, call);
+        method.instructions.insertBefore(call, replacement);
+        method.instructions.remove(call);
     }
 
     private static ArgumentConstants collectArgumentConstants(TransformContext context,

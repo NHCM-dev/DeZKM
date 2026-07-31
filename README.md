@@ -11,13 +11,13 @@ Zelix KlassMaster deobfuscation playground focused on ZKM 21+ style jars.
 The runnable fat jar is written to:
 
 ```text
-build/libs/DeZKM-0.5.0.jar
+build/libs/DeZKM-0.6.0.jar
 ```
 
 ## Usage
 
 ```powershell
-java -jar build\libs\DeZKM-0.5.0.jar input.jar output.jar --verbose
+java -jar build\libs\DeZKM-0.6.0.jar input.jar output.jar --verbose
 ```
 
 If `output.jar` is omitted, DeZKM writes `<input>-dezkm.jar` next to the input jar.
@@ -26,7 +26,7 @@ Output jars are first written to a temporary file and replace the target only af
 Options:
 
 ```text
---no-execute   Do not load/execute original classes for ZKM long MPC decryption
+--no-execute   Disable isolated JVM evaluation for ZKM MPC and pure static arrays
 --no-flow      Skip ZKM flow cleanup
 --no-strings   Skip string decryption
 --no-numbers   Skip extra number simplification passes
@@ -57,7 +57,8 @@ Options:
 - `zkm-strings`: restores inline XOR and DES string pools, legacy JSR XOR literals, partial enum-name pools with corroborating field mappings, local string-array stores, and constant decryptor calls.
 - `zkm-numbers`: evaluates constant primitive decryptor invocations through the restricted interpreter, including booleans and all JVM primitive types.
 - `zkm-static-scalar-tail`: decodes the legacy ZKM static long state machine when its complete control-flow template and repeated key are proven.
-- `zkm-flow`: removes common ZKM long-compare and fake local-variable jump flow noise, based on the public zkm-flow write-up pattern family.
+- `zkm-static-primitive-arrays`: evaluates only side-effect-free ZKM DES initializers that call a strict JDK crypto/string whitelist and write this class's `static final` primitive arrays, then emits compact literal assignments.
+- `zkm-flow`: removes common ZKM guard flow and folds locally proven arithmetic comparisons and switch keys. Expressions containing field reads, calls, array access, monitor operations, or exception boundaries are rejected.
 - `zkm-trap-cleanup`: removes useless ZKM exception trap try/catch blocks and unreachable handler islands.
 - `zkm-invokedynamic`: reconstructs ZKM owner-local invokedynamic reference tables and replaces resolvable field/method reference callsites with direct bytecode instructions.
 - `static-init-rebuild`: replaces fully resolved static decryptor initializers with direct constant field assignments.
@@ -69,7 +70,7 @@ Options:
 
 ## Notes
 
-The interpreter is intentionally restricted: it evaluates string/array/primitive bytecode and selected JDK/crypto/string APIs, but it does not freely run arbitrary target code. By default, the long MPC pass may load original classes in an isolated class loader because that ZKM scheme is stateful. A class loader is not a security sandbox; use `--no-execute` for untrusted jars. Static interpreter-based decryption still runs with that option.
+The interpreter is intentionally restricted: it evaluates string/array/primitive bytecode and selected JDK/crypto/string APIs, but it does not freely run arbitrary target code. By default, the long MPC and pure static-array passes may load sanitized classes in isolated class loaders because those ZKM schemes are stateful. A class loader is not a security sandbox; use `--no-execute` for untrusted jars. Non-executing static interpreter passes still run with that option.
 
 DeZKM does not guess values initialized by native code or genuinely runtime-derived keys. Those residuals are reported in the audit instead. JVM `ConstantValue` attributes support scalar primitives and strings only; object and array field initializers remain in a compact `<clinit>`, though decompilers such as CFR can render them at the field declaration.
 

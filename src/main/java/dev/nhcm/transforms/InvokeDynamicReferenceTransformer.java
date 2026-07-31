@@ -5,23 +5,34 @@ import dev.nhcm.core.TransformContext;
 import dev.nhcm.core.Transformer;
 import dev.nhcm.util.AsmHelper;
 import dev.nhcm.util.ValueResolver;
+import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Handle;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
+import org.objectweb.asm.ConstantDynamic;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.InsnList;
+import org.objectweb.asm.tree.InsnNode;
 import org.objectweb.asm.tree.InvokeDynamicInsnNode;
+import org.objectweb.asm.tree.JumpInsnNode;
+import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
+import org.objectweb.asm.tree.MultiANewArrayInsnNode;
 import org.objectweb.asm.tree.TableSwitchInsnNode;
+import org.objectweb.asm.tree.TypeInsnNode;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 public final class InvokeDynamicReferenceTransformer implements Transformer, Opcodes {
     @Override
@@ -34,13 +45,15 @@ public final class InvokeDynamicReferenceTransformer implements Transformer, Opc
         if (!context.options().analyzeInvokeDynamic) {
             return 0;
         }
+        ValueResolver.clearAnalysisCache();
 
         int totalIndy = 0;
-        int ownerLocal = 0;
+        int zkmReferences = 0;
         int nonConstantKeys = 0;
         int noTable = 0;
         int unresolved = 0;
         int changes = 0;
+        Map<String, Integer> remainingByHelper = new HashMap<>();
         java.util.List<String> debugExamples = new java.util.ArrayList<>();
 
         Map<String, ReferenceTable> tables = new HashMap<>();
@@ -77,15 +90,17 @@ public final class InvokeDynamicReferenceTransformer implements Transformer, Opc
                         continue;
                     }
                     totalIndy++;
-                    if (!isOwnerLocalBootstrap(jarClass.node().name, indy.bsm)) {
+                    if (!isZkmReferenceBootstrap(indy.bsm)) {
                         continue;
                     }
-                    ownerLocal++;
-                    ReferenceTable table = tables.get(jarClass.node().name);
+                    zkmReferences++;
+                    ReferenceTable table = tables.get(indy.bsm.getOwner());
                     if (table == null) {
+                        remainingByHelper.merge(indy.bsm.getOwner(), 1, Integer::sum);
                         if (context.options().verbose && debugExamples.size() < 5) {
                             debugExamples.add("no-table " + jarClass.node().name + "." + method.name + method.desc
-                                    + " indy " + printableName(indy.name) + indy.desc);
+                                    + " indy " + printableName(indy.name) + indy.desc
+                                    + " bootstrap=" + indy.bsm.getOwner());
                         }
                         noTable++;
                         unresolved++;
@@ -95,6 +110,12 @@ public final class InvokeDynamicReferenceTransformer implements Transformer, Opc
                     KeyPair keys = collectTrailingLongKeys(context, method, indy);
                     if (keys == null) {
                         nonConstantKeys++;
+                        remainingByHelper.merge(indy.bsm.getOwner(), 1, Integer::sum);
+                        if (context.options().debug && debugExamples.size() < 5) {
+                            debugExamples.add("dynamic-key " + jarClass.node().name + "."
+                                    + method.name + method.desc + " indy " + printableName(indy.name)
+                                    + indy.desc + " " + describeTrailingLongKeys(context, method, indy));
+                        }
                         continue;
                     }
 
@@ -106,26 +127,165 @@ public final class InvokeDynamicReferenceTransformer implements Transformer, Opc
                                     + " keys=(" + keys.first() + "," + keys.second() + ") " + table.debug(keys.first(), keys.second()));
                         }
                         unresolved++;
+                        remainingByHelper.merge(indy.bsm.getOwner(), 1, Integer::sum);
                         continue;
                     }
                     if (replaceInvokeDynamic(context, method, indy, keys, member)) {
                         changes++;
                     } else {
                         unresolved++;
+                        remainingByHelper.merge(indy.bsm.getOwner(), 1, Integer::sum);
                     }
                 }
             }
         }
 
-        if (ownerLocal > changes) {
-            context.note("ZKM invokedynamic references: replaced " + changes + "/" + ownerLocal
-                    + " owner-local callsites (total indy " + totalIndy + ", dynamic-key " + nonConstantKeys
+        if (zkmReferences > changes) {
+            context.note("ZKM invokedynamic references: replaced " + changes + "/" + zkmReferences
+                    + " callsites (total indy " + totalIndy + ", dynamic-key " + nonConstantKeys
                     + ", no-table " + noTable + ", unresolved " + unresolved + "). Dynamic-key sites usually come from methodParameterChanges=random.");
         }
         if (context.options().verbose && !debugExamples.isEmpty()) {
             context.note("First unresolved invokedynamic examples: " + String.join(" | ", debugExamples));
         }
-        return changes;
+        int removedHelpers = removeResolvedHelpers(context, tables, remainingByHelper);
+        if (removedHelpers > 0) {
+            context.note("Removed " + removedHelpers + " unreferenced ZKM invokedynamic helper classes.");
+        }
+        return changes + removedHelpers;
+    }
+
+    private static String describeTrailingLongKeys(TransformContext context,
+                                                   MethodNode method,
+                                                   InvokeDynamicInsnNode indy) {
+        AbstractInsnNode secondEnd = AsmHelper.previousReal(indy);
+        ValueResolver.Producer second = ValueResolver.readProducer(
+                context, method, secondEnd, Type.LONG_TYPE, 0);
+        if (second == null) {
+            return "second=unreadable(opcode=" + opcodeOf(secondEnd) + ")";
+        }
+        if (!second.known()) {
+            return "second=unknown(opcode=" + opcodeOf(secondEnd) + ")";
+        }
+        AbstractInsnNode firstEnd = AsmHelper.previousReal(second.firstInsn());
+        ValueResolver.Producer first = ValueResolver.readProducer(
+                context, method, firstEnd, Type.LONG_TYPE, 0);
+        if (first == null) {
+            return "second=" + second.value() + ", first=unreadable(opcode=" + opcodeOf(firstEnd) + ")";
+        }
+        return "second=" + second.value() + ", first="
+                + (first.known() ? first.value() : "unknown")
+                + "(opcode=" + opcodeOf(firstEnd) + ")";
+    }
+
+    private static int opcodeOf(AbstractInsnNode insn) {
+        return insn == null ? -1 : insn.getOpcode();
+    }
+
+    private static int removeResolvedHelpers(TransformContext context,
+                                             Map<String, ReferenceTable> tables,
+                                             Map<String, Integer> remainingByHelper) {
+        List<String> removable = new java.util.ArrayList<>();
+        for (String helper : tables.keySet()) {
+            JarClass helperClass = context.classMap().get(helper);
+            if (helperClass == null
+                    || context.isClassExcluded(helperClass)
+                    || remainingByHelper.getOrDefault(helper, 0) != 0
+                    || isReferencedOutside(context, helper)) {
+                continue;
+            }
+            removable.add(helper);
+        }
+        removable.forEach(context.classMap()::remove);
+        return removable.size();
+    }
+
+    private static boolean isReferencedOutside(TransformContext context, String helper) {
+        for (JarClass jarClass : context.classes()) {
+            ClassNode owner = jarClass.node();
+            if (owner.name.equals(helper)) {
+                continue;
+            }
+            if (helper.equals(owner.superName)
+                    || owner.interfaces.contains(helper)
+                    || helper.equals(owner.outerClass)
+                    || helper.equals(owner.nestHostClass)
+                    || owner.nestMembers != null && owner.nestMembers.contains(helper)
+                    || owner.permittedSubclasses != null && owner.permittedSubclasses.contains(helper)) {
+                return true;
+            }
+            for (org.objectweb.asm.tree.FieldNode field : owner.fields) {
+                if (mentions(field.desc, helper) || mentions(field.signature, helper)) {
+                    return true;
+                }
+            }
+            for (MethodNode method : owner.methods) {
+                if (mentions(method.desc, helper)
+                        || mentions(method.signature, helper)
+                        || method.exceptions != null && method.exceptions.contains(helper)) {
+                    return true;
+                }
+                for (AbstractInsnNode insn : method.instructions.toArray()) {
+                    if (insn instanceof FieldInsnNode field
+                            && (field.owner.equals(helper) || mentions(field.desc, helper))) {
+                        return true;
+                    }
+                    if (insn instanceof MethodInsnNode call
+                            && (call.owner.equals(helper) || mentions(call.desc, helper))) {
+                        return true;
+                    }
+                    if (insn instanceof TypeInsnNode type && mentions(type.desc, helper)) {
+                        return true;
+                    }
+                    if (insn instanceof MultiANewArrayInsnNode multi && mentions(multi.desc, helper)) {
+                        return true;
+                    }
+                    if (insn instanceof InvokeDynamicInsnNode indy) {
+                        if (handleMentions(indy.bsm, helper) || mentions(indy.desc, helper)) {
+                            return true;
+                        }
+                        for (Object arg : indy.bsmArgs) {
+                            if (constantMentions(arg, helper)) {
+                                return true;
+                            }
+                        }
+                    }
+                    if (insn instanceof LdcInsnNode ldc && constantMentions(ldc.cst, helper)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean constantMentions(Object value, String helper) {
+        if (value instanceof Handle handle) {
+            return handleMentions(handle, helper);
+        }
+        if (value instanceof Type type) {
+            return mentions(type.getDescriptor(), helper);
+        }
+        if (value instanceof ConstantDynamic dynamic) {
+            if (mentions(dynamic.getDescriptor(), helper)
+                    || handleMentions(dynamic.getBootstrapMethod(), helper)) {
+                return true;
+            }
+            for (int i = 0; i < dynamic.getBootstrapMethodArgumentCount(); i++) {
+                if (constantMentions(dynamic.getBootstrapMethodArgument(i), helper)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean handleMentions(Handle handle, String helper) {
+        return handle.getOwner().equals(helper) || mentions(handle.getDesc(), helper);
+    }
+
+    private static boolean mentions(String value, String helper) {
+        return value != null && (value.equals(helper) || value.contains("L" + helper + ";"));
     }
 
     private static String printableName(String name) {
@@ -140,58 +300,67 @@ public final class InvokeDynamicReferenceTransformer implements Transformer, Opc
     }
 
     private static boolean replaceInvokeDynamic(TransformContext context,
-                                                MethodNode method,
-                                                InvokeDynamicInsnNode indy,
-                                                KeyPair keys,
-                                                MemberRef member) {
+                                                 MethodNode method,
+                                                 InvokeDynamicInsnNode indy,
+                                                 KeyPair keys,
+                                                 MemberRef member) {
         InsnList replacement = new InsnList();
-        char kind = indy.name.isEmpty() ? 0 : indy.name.charAt(0);
+        // The two ZKM keys are the trailing stack arguments. Consume their values
+        // at the callsite instead of deleting producer instructions: a producer
+        // may trigger class initialization or contain another observable effect.
+        replacement.add(new InsnNode(POP2));
+        replacement.add(new InsnNode(POP2));
         if (member instanceof MethodRef methodRef) {
             if (context.isMethodExcluded(methodRef.owner, methodRef.name, methodRef.desc)) {
                 return false;
             }
-            int opcode = switch (kind) {
-                case 'u', 165 -> INVOKESTATIC;
-                case 'w', 197 -> isInterface(context, methodRef.owner) ? INVOKEINTERFACE : INVOKEVIRTUAL;
-                default -> INVOKESPECIAL;
+            Optional<Boolean> ownerInterface = interfaceStatus(context, methodRef.owner);
+            if (ownerInterface.isEmpty()) {
+                return false;
+            }
+            int opcode = switch (methodRef.kind) {
+                case STATIC -> INVOKESTATIC;
+                case VIRTUAL -> ownerInterface.get() ? INVOKEINTERFACE : INVOKEVIRTUAL;
+                case SPECIAL -> INVOKESPECIAL;
             };
-            replacement.add(new MethodInsnNode(opcode, methodRef.owner, methodRef.name, methodRef.desc, opcode == INVOKEINTERFACE));
+            replacement.add(new MethodInsnNode(opcode, methodRef.owner, methodRef.name,
+                    methodRef.desc, ownerInterface.get()));
         } else if (member instanceof FieldRef fieldRef) {
             if (context.isFieldExcluded(fieldRef.owner, fieldRef.name, fieldRef.desc)) {
                 return false;
             }
-            int opcode;
-            if (kind == 204 || kind == 162) {
-                opcode = GETFIELD;
-            } else if (kind == 104 || kind == 209) {
-                opcode = PUTFIELD;
-            } else if (kind == 100 || kind == 119) {
-                opcode = GETSTATIC;
-            } else if (kind == 217 || kind == 249) {
-                opcode = PUTSTATIC;
-            } else {
-                return false;
-            }
-            replacement.add(new FieldInsnNode(opcode, fieldRef.owner, fieldRef.name, fieldRef.desc));
+            replacement.add(new FieldInsnNode(fieldRef.kind.opcode, fieldRef.owner, fieldRef.name, fieldRef.desc));
         } else {
             return false;
         }
 
         method.instructions.insertBefore(indy, replacement);
-        AsmHelper.removeInclusive(method.instructions, keys.firstProducer.firstInsn, keys.firstProducer.lastInsn);
-        AsmHelper.removeInclusive(method.instructions, keys.secondProducer.firstInsn, keys.secondProducer.lastInsn);
         method.instructions.remove(indy);
+        ValueResolver.invalidateAnalysis(method);
         return true;
     }
 
-    private static boolean isInterface(TransformContext context, String owner) {
+    static Optional<Boolean> interfaceStatus(TransformContext context, String owner) {
         Optional<ClassNode> node = context.findClass(owner);
-        return node.isPresent() && (node.get().access & ACC_INTERFACE) != 0;
+        if (node.isPresent()) {
+            return Optional.of((node.get().access & ACC_INTERFACE) != 0);
+        }
+        if (owner.startsWith("[")) {
+            return Optional.of(false);
+        }
+        String resource = owner + ".class";
+        try (InputStream stream = ClassLoader.getSystemResourceAsStream(resource)) {
+            if (stream == null) {
+                return Optional.empty();
+            }
+            return Optional.of((new ClassReader(stream).getAccess() & ACC_INTERFACE) != 0);
+        } catch (IOException | RuntimeException ignored) {
+            return Optional.empty();
+        }
     }
 
-    private static boolean isOwnerLocalBootstrap(String owner, Handle bsm) {
+    private static boolean isZkmReferenceBootstrap(Handle bsm) {
         return bsm.getTag() == H_INVOKESTATIC
-                && bsm.getOwner().equals(owner)
                 && bsm.getDesc().equals("(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;");
     }
 
@@ -235,10 +404,29 @@ public final class InvokeDynamicReferenceTransformer implements Transformer, Opc
     private sealed interface MemberRef permits MethodRef, FieldRef {
     }
 
-    private record MethodRef(String owner, String name, String desc) implements MemberRef {
+    private record MethodRef(String owner, String name, String desc, MethodKind kind) implements MemberRef {
     }
 
-    private record FieldRef(String owner, String name, String desc) implements MemberRef {
+    private record FieldRef(String owner, String name, String desc, FieldKind kind) implements MemberRef {
+    }
+
+    private enum MethodKind {
+        STATIC,
+        VIRTUAL,
+        SPECIAL
+    }
+
+    private enum FieldKind {
+        GET_INSTANCE(GETFIELD),
+        PUT_INSTANCE(PUTFIELD),
+        GET_STATIC(GETSTATIC),
+        PUT_STATIC(PUTSTATIC);
+
+        private final int opcode;
+
+        FieldKind(int opcode) {
+            this.opcode = opcode;
+        }
     }
 
     private static final class ReferenceTable {
@@ -248,19 +436,22 @@ public final class InvokeDynamicReferenceTransformer implements Transformer, Opc
         private final String[] strings;
         private final String[] primitiveDescriptors;
         private final int[] switchKeys;
+        private final ReferenceKinds kinds;
 
         private ReferenceTable(String objectField,
                                String stringField,
                                Object[] objects,
                                String[] strings,
                                String[] primitiveDescriptors,
-                               int[] switchKeys) {
+                               int[] switchKeys,
+                               ReferenceKinds kinds) {
             this.objectField = objectField;
             this.stringField = stringField;
             this.objects = objects;
             this.strings = strings;
             this.primitiveDescriptors = primitiveDescriptors;
             this.switchKeys = switchKeys;
+            this.kinds = kinds;
         }
 
         static ReferenceTable extract(JarClass jarClass) {
@@ -274,7 +465,8 @@ public final class InvokeDynamicReferenceTransformer implements Transformer, Opc
                 return null;
             }
             int[] switchKeys = extractSwitchKeys(indexMethod);
-            if (switchKeys == null) {
+            ReferenceKinds kinds = ReferenceKinds.extract(jarClass);
+            if (switchKeys == null || kinds == null) {
                 return null;
             }
 
@@ -286,7 +478,8 @@ public final class InvokeDynamicReferenceTransformer implements Transformer, Opc
             readObjectStores(insns, objects, primitiveDescriptors);
             readStringStores(insns, layout.stringField, strings);
 
-            return new ReferenceTable(layout.objectField, layout.stringField, objects, strings, primitiveDescriptors, switchKeys);
+            return new ReferenceTable(layout.objectField, layout.stringField, objects, strings,
+                    primitiveDescriptors, switchKeys, kinds);
         }
 
         MemberRef resolve(String indyName, String indyDesc, long key1, long key2) {
@@ -300,7 +493,8 @@ public final class InvokeDynamicReferenceTransformer implements Transformer, Opc
             }
 
             char kind = indyName.isEmpty() ? 0 : indyName.charAt(0);
-            if (isFieldKind(kind, indyDesc)) {
+            FieldKind fieldKind = kinds.fieldKind(kind);
+            if (fieldKind != null) {
                 if (parts.length != 3) {
                     return null;
                 }
@@ -309,9 +503,13 @@ public final class InvokeDynamicReferenceTransformer implements Transformer, Opc
                 if (owner == null || desc == null) {
                     return null;
                 }
-                return new FieldRef(owner, parts[1], desc);
+                return new FieldRef(owner, parts[1], desc, fieldKind);
             }
 
+            MethodKind methodKind = kinds.methodKind(kind);
+            if (methodKind == null) {
+                return null;
+            }
             String owner = classNameFromToken(parts[0], true);
             String returnDesc = descriptorFromToken(parts[parts.length - 1]);
             if (owner == null || returnDesc == null) {
@@ -326,19 +524,7 @@ public final class InvokeDynamicReferenceTransformer implements Transformer, Opc
                 desc.append(argDesc);
             }
             desc.append(')').append(returnDesc);
-            return new MethodRef(owner, parts[1], desc.toString());
-        }
-
-        private static boolean isFieldKind(char kind, String indyDesc) {
-            int argCount = Type.getArgumentTypes(indyDesc).length;
-            return switch (kind) {
-                case 204, 162 -> argCount == 3;
-                case 104, 209 -> argCount == 4;
-                case 100 -> argCount == 2;
-                case 217, 249 -> argCount == 3;
-                case 119 -> argCount == 2;
-                default -> false;
-            };
+            return new MethodRef(owner, parts[1], desc.toString(), methodKind);
         }
 
         private static String[] trimTrailingEmpty(String[] parts) {
@@ -640,6 +826,157 @@ public final class InvokeDynamicReferenceTransformer implements Transformer, Opc
         }
 
         private record ClinitLayout(String objectField, String stringField, int objectSize, int stringSize, String initMethod) {
+        }
+    }
+
+    private static final class ReferenceKinds {
+        private static final String LOOKUP = "java/lang/invoke/MethodHandles$Lookup";
+
+        private final Map<Character, FieldKind> fields;
+        private final Character virtualMethod;
+        private final Character staticMethod;
+
+        private ReferenceKinds(Map<Character, FieldKind> fields,
+                               Character virtualMethod,
+                               Character staticMethod) {
+            this.fields = fields;
+            this.virtualMethod = virtualMethod;
+            this.staticMethod = staticMethod;
+        }
+
+        static ReferenceKinds extract(JarClass jarClass) {
+            for (MethodNode method : jarClass.node().methods) {
+                if (!containsLookupResolver(method)) {
+                    continue;
+                }
+
+                Map<String, Character> guarded = new HashMap<>();
+                for (AbstractInsnNode insn : method.instructions.toArray()) {
+                    if (insn instanceof MethodInsnNode call
+                            && call.owner.equals(LOOKUP)
+                            && call.name.startsWith("find")) {
+                        Character value = guardedCharacter(method, call);
+                        if (value != null) {
+                            guarded.put(call.name, value);
+                        }
+                    }
+                }
+
+                Set<Character> fieldCharacters = fieldCharacters(method);
+                Character getter = guarded.get("findGetter");
+                Character setter = guarded.get("findSetter");
+                Character staticGetter = guarded.get("findStaticGetter");
+                Character virtualMethod = guarded.get("findVirtual");
+                Character staticMethod = guarded.get("findStatic");
+                if (getter == null || setter == null || staticGetter == null
+                        || virtualMethod == null || staticMethod == null || fieldCharacters.size() != 4) {
+                    continue;
+                }
+
+                Set<Character> remaining = new HashSet<>(fieldCharacters);
+                remaining.remove(getter);
+                remaining.remove(setter);
+                remaining.remove(staticGetter);
+                if (remaining.size() != 1) {
+                    continue;
+                }
+
+                Map<Character, FieldKind> fields = new HashMap<>();
+                fields.put(getter, FieldKind.GET_INSTANCE);
+                fields.put(setter, FieldKind.PUT_INSTANCE);
+                fields.put(staticGetter, FieldKind.GET_STATIC);
+                fields.put(remaining.iterator().next(), FieldKind.PUT_STATIC);
+                return new ReferenceKinds(fields, virtualMethod, staticMethod);
+            }
+            return null;
+        }
+
+        FieldKind fieldKind(char value) {
+            return fields.get(value);
+        }
+
+        MethodKind methodKind(char value) {
+            if (virtualMethod != null && value == virtualMethod) {
+                return MethodKind.VIRTUAL;
+            }
+            if (staticMethod != null && value == staticMethod) {
+                return MethodKind.STATIC;
+            }
+            return fields.containsKey(value) ? null : MethodKind.SPECIAL;
+        }
+
+        private static boolean containsLookupResolver(MethodNode method) {
+            boolean field = false;
+            boolean methodCall = false;
+            for (AbstractInsnNode insn : method.instructions.toArray()) {
+                if (!(insn instanceof MethodInsnNode call) || !call.owner.equals(LOOKUP)) {
+                    continue;
+                }
+                field |= call.name.equals("findGetter");
+                methodCall |= call.name.equals("findVirtual");
+            }
+            return field && methodCall;
+        }
+
+        private static Character guardedCharacter(MethodNode method, MethodInsnNode lookupCall) {
+            Map<AbstractInsnNode, Integer> indexes = instructionIndexes(method);
+            int callIndex = indexes.getOrDefault(lookupCall, -1);
+            int inspected = 0;
+            for (AbstractInsnNode cursor = lookupCall.getPrevious();
+                 cursor != null && inspected < 40;
+                 cursor = cursor.getPrevious()) {
+                if (cursor.getOpcode() >= 0) {
+                    inspected++;
+                }
+                if (!(cursor instanceof JumpInsnNode jump) || jump.getOpcode() != IF_ICMPNE) {
+                    continue;
+                }
+                int targetIndex = indexes.getOrDefault(jump.label, -1);
+                if (targetIndex <= callIndex) {
+                    continue;
+                }
+                Optional<Integer> value = AsmHelper.intValue(AsmHelper.previousReal(jump));
+                if (value.isPresent() && value.get() >= Character.MIN_VALUE && value.get() <= Character.MAX_VALUE) {
+                    return (char) value.get().intValue();
+                }
+            }
+            return null;
+        }
+
+        private static Set<Character> fieldCharacters(MethodNode method) {
+            Set<Character> result = new HashSet<>();
+            AbstractInsnNode fieldResolver = null;
+            for (AbstractInsnNode insn : method.instructions.toArray()) {
+                if (insn instanceof MethodInsnNode call
+                        && call.desc.equals("(JJ)Ljava/lang/reflect/Field;")) {
+                    fieldResolver = call;
+                    break;
+                }
+            }
+            if (fieldResolver == null) {
+                return result;
+            }
+
+            for (AbstractInsnNode insn = method.instructions.getFirst(); insn != fieldResolver; insn = insn.getNext()) {
+                if (!(insn instanceof JumpInsnNode jump)
+                        || (jump.getOpcode() != IF_ICMPEQ && jump.getOpcode() != IF_ICMPNE)) {
+                    continue;
+                }
+                Optional<Integer> value = AsmHelper.intValue(AsmHelper.previousReal(jump));
+                if (value.isPresent() && value.get() >= Character.MIN_VALUE && value.get() <= Character.MAX_VALUE) {
+                    result.add((char) value.get().intValue());
+                }
+            }
+            return result;
+        }
+
+        private static Map<AbstractInsnNode, Integer> instructionIndexes(MethodNode method) {
+            Map<AbstractInsnNode, Integer> indexes = new HashMap<>();
+            int index = 0;
+            for (AbstractInsnNode insn = method.instructions.getFirst(); insn != null; insn = insn.getNext()) {
+                indexes.put(insn, index++);
+            }
+            return indexes;
         }
     }
 }

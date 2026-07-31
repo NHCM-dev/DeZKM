@@ -29,14 +29,23 @@ public final class BytecodeValidator {
             if (method.instructions == null || method.instructions.size() == 0) {
                 continue;
             }
-            validateTargets(owner, method, issues);
-            try {
-                Analyzer<BasicValue> analyzer = new Analyzer<>(new BasicVerifier());
-                analyzer.analyze(owner.name, method);
-            } catch (AnalyzerException | RuntimeException exception) {
-                issues.add(new Issue(owner.name, method.name, method.desc,
-                        exception.getClass().getSimpleName() + ": " + safeMessage(exception)));
-            }
+            issues.addAll(validateMethod(owner, method));
+        }
+        return issues;
+    }
+
+    public static List<Issue> validateMethod(ClassNode owner, MethodNode method) {
+        if (method.instructions == null || method.instructions.size() == 0) {
+            return List.of();
+        }
+        List<Issue> issues = new ArrayList<>();
+        validateTargets(owner, method, issues);
+        try {
+            Analyzer<BasicValue> analyzer = new Analyzer<>(new BasicVerifier());
+            analyzer.analyze(owner.name, method);
+        } catch (AnalyzerException | RuntimeException exception) {
+            issues.add(new Issue(owner.name, method.name, method.desc,
+                    exception.getClass().getSimpleName() + ": " + safeMessage(exception)));
         }
         return issues;
     }

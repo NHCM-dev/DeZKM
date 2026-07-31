@@ -29,11 +29,15 @@ public final class StaticFieldInlinerTransformer implements Transformer, Opcodes
                 continue;
             }
             for (MethodNode method : jarClass.node().methods) {
-                if (context.isMethodExcluded(jarClass.node(), method)) {
+                if (context.isMethodExcluded(jarClass.node(), method)
+                        || method.name.equals("<clinit>")) {
                     continue;
                 }
                 for (AbstractInsnNode insn : method.instructions.toArray()) {
                     if (!(insn instanceof FieldInsnNode field) || field.getOpcode() != GETSTATIC) {
+                        continue;
+                    }
+                    if (!field.owner.equals(jarClass.node().name)) {
                         continue;
                     }
                     if (context.isFieldExcluded(field.owner, field.name, field.desc)) {
@@ -43,6 +47,9 @@ public final class StaticFieldInlinerTransformer implements Transformer, Opcodes
                         continue;
                     }
                     Optional<Object> known = context.knownValues().getStatic(field.owner, field.name, field.desc);
+                    if (known.isEmpty()) {
+                        known = constantValue(context, field);
+                    }
                     if (known.isEmpty() || !canInline(known.get())) {
                         continue;
                     }
@@ -55,6 +62,19 @@ public final class StaticFieldInlinerTransformer implements Transformer, Opcodes
             }
         }
         return changes;
+    }
+
+    private static Optional<Object> constantValue(TransformContext context, FieldInsnNode reference) {
+        return context.findClass(reference.owner).flatMap(owner -> {
+            for (FieldNode field : owner.fields) {
+                if (field.name.equals(reference.name)
+                        && field.desc.equals(reference.desc)
+                        && field.value != null) {
+                    return Optional.of(field.value);
+                }
+            }
+            return Optional.empty();
+        });
     }
 
     private static boolean safeConstantField(TransformContext context,
