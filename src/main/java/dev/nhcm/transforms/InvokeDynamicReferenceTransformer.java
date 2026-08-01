@@ -23,6 +23,7 @@ import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.MultiANewArrayInsnNode;
 import org.objectweb.asm.tree.TableSwitchInsnNode;
 import org.objectweb.asm.tree.TypeInsnNode;
+import org.objectweb.asm.tree.VarInsnNode;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -52,6 +53,7 @@ public final class InvokeDynamicReferenceTransformer implements Transformer, Opc
         int nonConstantKeys = 0;
         int noTable = 0;
         int unresolved = 0;
+        int incompatibleTypes = 0;
         int changes = 0;
         Map<String, Integer> remainingByHelper = new HashMap<>();
         java.util.List<String> debugExamples = new java.util.ArrayList<>();
@@ -130,9 +132,13 @@ public final class InvokeDynamicReferenceTransformer implements Transformer, Opc
                         remainingByHelper.merge(indy.bsm.getOwner(), 1, Integer::sum);
                         continue;
                     }
-                    if (replaceInvokeDynamic(context, method, indy, keys, member)) {
+                    RewriteOutcome outcome = replaceInvokeDynamic(context, method, indy, keys, member);
+                    if (outcome == RewriteOutcome.REPLACED) {
                         changes++;
                     } else {
+                        if (outcome == RewriteOutcome.INCOMPATIBLE_TYPES) {
+                            incompatibleTypes++;
+                        }
                         unresolved++;
                         remainingByHelper.merge(indy.bsm.getOwner(), 1, Integer::sum);
                     }
@@ -143,7 +149,8 @@ public final class InvokeDynamicReferenceTransformer implements Transformer, Opc
         if (zkmReferences > changes) {
             context.note("ZKM invokedynamic references: replaced " + changes + "/" + zkmReferences
                     + " callsites (total indy " + totalIndy + ", dynamic-key " + nonConstantKeys
-                    + ", no-table " + noTable + ", unresolved " + unresolved + "). Dynamic-key sites usually come from methodParameterChanges=random.");
+                    + ", no-table " + noTable + ", type-incompatible " + incompatibleTypes
+                    + ", unresolved " + unresolved + "). Dynamic-key sites usually come from methodParameterChanges=random.");
         }
         if (context.options().verbose && !debugExamples.isEmpty()) {
             context.note("First unresolved invokedynamic examples: " + String.join(" | ", debugExamples));
@@ -299,45 +306,256 @@ public final class InvokeDynamicReferenceTransformer implements Transformer, Opc
         return name;
     }
 
-    private static boolean replaceInvokeDynamic(TransformContext context,
-                                                 MethodNode method,
-                                                 InvokeDynamicInsnNode indy,
-                                                 KeyPair keys,
-                                                 MemberRef member) {
+    private static RewriteOutcome replaceInvokeDynamic(TransformContext context,
+                                                        MethodNode method,
+                                                        InvokeDynamicInsnNode indy,
+                                                        KeyPair keys,
+                                                        MemberRef member) {
         InsnList replacement = new InsnList();
         // The two ZKM keys are the trailing stack arguments. Consume their values
         // at the callsite instead of deleting producer instructions: a producer
         // may trigger class initialization or contain another observable effect.
         replacement.add(new InsnNode(POP2));
         replacement.add(new InsnNode(POP2));
+        CallSiteAdaptation adaptation;
         if (member instanceof MethodRef methodRef) {
+            if (methodRef.name.startsWith("<")) {
+                return RewriteOutcome.INCOMPATIBLE_TYPES;
+            }
             if (context.isMethodExcluded(methodRef.owner, methodRef.name, methodRef.desc)) {
-                return false;
+                return RewriteOutcome.EXCLUDED;
             }
             Optional<Boolean> ownerInterface = interfaceStatus(context, methodRef.owner);
             if (ownerInterface.isEmpty()) {
-                return false;
+                return RewriteOutcome.UNKNOWN_OWNER_KIND;
             }
             int opcode = switch (methodRef.kind) {
                 case STATIC -> INVOKESTATIC;
                 case VIRTUAL -> ownerInterface.get() ? INVOKEINTERFACE : INVOKEVIRTUAL;
                 case SPECIAL -> INVOKESPECIAL;
             };
+            adaptation = adaptationForMethod(indy.desc, methodRef);
+            if (!adaptation.compatible) {
+                return RewriteOutcome.INCOMPATIBLE_TYPES;
+            }
+            appendArgumentAdaptation(method, replacement, adaptation);
             replacement.add(new MethodInsnNode(opcode, methodRef.owner, methodRef.name,
                     methodRef.desc, ownerInterface.get()));
         } else if (member instanceof FieldRef fieldRef) {
             if (context.isFieldExcluded(fieldRef.owner, fieldRef.name, fieldRef.desc)) {
-                return false;
+                return RewriteOutcome.EXCLUDED;
             }
+            adaptation = adaptationForField(indy.desc, fieldRef);
+            if (!adaptation.compatible) {
+                return RewriteOutcome.INCOMPATIBLE_TYPES;
+            }
+            appendArgumentAdaptation(method, replacement, adaptation);
             replacement.add(new FieldInsnNode(fieldRef.kind.opcode, fieldRef.owner, fieldRef.name, fieldRef.desc));
         } else {
-            return false;
+            return RewriteOutcome.INCOMPATIBLE_TYPES;
+        }
+        if (adaptation.returnCast != null) {
+            replacement.add(checkcast(adaptation.returnCast));
         }
 
         method.instructions.insertBefore(indy, replacement);
         method.instructions.remove(indy);
         ValueResolver.invalidateAnalysis(method);
+        return RewriteOutcome.REPLACED;
+    }
+
+    private static CallSiteAdaptation adaptationForMethod(String indyDesc, MethodRef method) {
+        String callSite = stripTrailingKeys(indyDesc);
+        Type target = Type.getMethodType(method.desc);
+        Type[] declared = target.getArgumentTypes();
+        Type[] arguments;
+        if (method.kind == MethodKind.STATIC) {
+            arguments = declared;
+        } else {
+            arguments = new Type[declared.length + 1];
+            arguments[0] = Type.getObjectType(method.owner);
+            System.arraycopy(declared, 0, arguments, 1, declared.length);
+        }
+        return CallSiteAdaptation.between(callSite,
+                Type.getMethodDescriptor(target.getReturnType(), arguments));
+    }
+
+    private static CallSiteAdaptation adaptationForField(String indyDesc, FieldRef field) {
+        Type owner = Type.getObjectType(field.owner);
+        Type fieldType = Type.getType(field.desc);
+        String target = switch (field.kind) {
+            case GET_INSTANCE -> Type.getMethodDescriptor(fieldType, owner);
+            case PUT_INSTANCE -> Type.getMethodDescriptor(Type.VOID_TYPE, owner, fieldType);
+            case GET_STATIC -> Type.getMethodDescriptor(fieldType);
+            case PUT_STATIC -> Type.getMethodDescriptor(Type.VOID_TYPE, fieldType);
+        };
+        return CallSiteAdaptation.between(stripTrailingKeys(indyDesc), target);
+    }
+
+    private static String stripTrailingKeys(String descriptor) {
+        Type method = Type.getMethodType(descriptor);
+        Type[] arguments = method.getArgumentTypes();
+        if (arguments.length < 2
+                || arguments[arguments.length - 2].getSort() != Type.LONG
+                || arguments[arguments.length - 1].getSort() != Type.LONG) {
+            throw new IllegalArgumentException("descriptor does not end in two long keys: " + descriptor);
+        }
+        return Type.getMethodDescriptor(method.getReturnType(),
+                Arrays.copyOf(arguments, arguments.length - 2));
+    }
+
+    private static void appendArgumentAdaptation(MethodNode method,
+                                                 InsnList replacement,
+                                                 CallSiteAdaptation adaptation) {
+        if (!adaptation.hasArgumentCasts()) {
+            return;
+        }
+        ensureMaxLocals(method);
+        int[] locals = new int[adaptation.sourceArguments.length];
+        for (int index = adaptation.sourceArguments.length - 1; index >= 0; index--) {
+            Type source = adaptation.sourceArguments[index];
+            locals[index] = method.maxLocals;
+            method.maxLocals += source.getSize();
+            replacement.add(new VarInsnNode(source.getOpcode(ISTORE), locals[index]));
+        }
+        for (int index = 0; index < adaptation.sourceArguments.length; index++) {
+            Type source = adaptation.sourceArguments[index];
+            replacement.add(new VarInsnNode(source.getOpcode(ILOAD), locals[index]));
+            Type cast = adaptation.argumentCasts[index];
+            if (cast != null) {
+                replacement.add(checkcast(cast));
+            }
+        }
+    }
+
+    private static TypeInsnNode checkcast(Type type) {
+        return new TypeInsnNode(CHECKCAST,
+                type.getSort() == Type.ARRAY ? type.getDescriptor() : type.getInternalName());
+    }
+
+    private static void ensureMaxLocals(MethodNode method) {
+        int required = (method.access & ACC_STATIC) == 0 ? 1 : 0;
+        for (Type argument : Type.getArgumentTypes(method.desc)) {
+            required += argument.getSize();
+        }
+        for (AbstractInsnNode insn : method.instructions.toArray()) {
+            if (insn instanceof VarInsnNode variable) {
+                int size = variable.getOpcode() == LLOAD || variable.getOpcode() == DLOAD
+                        || variable.getOpcode() == LSTORE || variable.getOpcode() == DSTORE ? 2 : 1;
+                required = Math.max(required, variable.var + size);
+            }
+        }
+        method.maxLocals = Math.max(method.maxLocals, required);
+    }
+
+    static boolean rewriteMethodForTest(MethodNode method,
+                                        InvokeDynamicInsnNode indy,
+                                        String owner,
+                                        String name,
+                                        String descriptor,
+                                        int opcode,
+                                        boolean isInterface) {
+        if (name.startsWith("<")) {
+            return false;
+        }
+        MethodKind kind = switch (opcode) {
+            case INVOKESTATIC -> MethodKind.STATIC;
+            case INVOKEVIRTUAL, INVOKEINTERFACE -> MethodKind.VIRTUAL;
+            case INVOKESPECIAL -> MethodKind.SPECIAL;
+            default -> throw new IllegalArgumentException("unsupported opcode " + opcode);
+        };
+        MethodRef target = new MethodRef(owner, name, descriptor, kind);
+        CallSiteAdaptation adaptation = adaptationForMethod(indy.desc, target);
+        if (!adaptation.compatible) {
+            return false;
+        }
+        InsnList replacement = new InsnList();
+        replacement.add(new InsnNode(POP2));
+        replacement.add(new InsnNode(POP2));
+        appendArgumentAdaptation(method, replacement, adaptation);
+        replacement.add(new MethodInsnNode(opcode, owner, name, descriptor, isInterface));
+        if (adaptation.returnCast != null) {
+            replacement.add(checkcast(adaptation.returnCast));
+        }
+        method.instructions.insertBefore(indy, replacement);
+        method.instructions.remove(indy);
         return true;
+    }
+
+    private enum RewriteOutcome {
+        REPLACED,
+        EXCLUDED,
+        UNKNOWN_OWNER_KIND,
+        INCOMPATIBLE_TYPES
+    }
+
+    private static final class CallSiteAdaptation {
+        private final boolean compatible;
+        private final Type[] sourceArguments;
+        private final Type[] argumentCasts;
+        private final Type returnCast;
+
+        private CallSiteAdaptation(boolean compatible,
+                                   Type[] sourceArguments,
+                                   Type[] argumentCasts,
+                                   Type returnCast) {
+            this.compatible = compatible;
+            this.sourceArguments = sourceArguments;
+            this.argumentCasts = argumentCasts;
+            this.returnCast = returnCast;
+        }
+
+        private static CallSiteAdaptation between(String callSiteDescriptor,
+                                                  String targetDescriptor) {
+            try {
+                Type callSite = Type.getMethodType(callSiteDescriptor);
+                Type target = Type.getMethodType(targetDescriptor);
+                Type[] sources = callSite.getArgumentTypes();
+                Type[] destinations = target.getArgumentTypes();
+                if (sources.length != destinations.length) {
+                    return incompatible(sources);
+                }
+                Type[] casts = new Type[sources.length];
+                for (int index = 0; index < sources.length; index++) {
+                    if (sources[index].equals(destinations[index])) {
+                        continue;
+                    }
+                    if (!isReference(sources[index]) || !isReference(destinations[index])) {
+                        return incompatible(sources);
+                    }
+                    casts[index] = destinations[index];
+                }
+                Type targetReturn = target.getReturnType();
+                Type callSiteReturn = callSite.getReturnType();
+                Type returnCast = null;
+                if (!targetReturn.equals(callSiteReturn)) {
+                    if (!isReference(targetReturn) || !isReference(callSiteReturn)) {
+                        return incompatible(sources);
+                    }
+                    returnCast = callSiteReturn;
+                }
+                return new CallSiteAdaptation(true, sources, casts, returnCast);
+            } catch (RuntimeException ignored) {
+                return incompatible(new Type[0]);
+            }
+        }
+
+        private static CallSiteAdaptation incompatible(Type[] sources) {
+            return new CallSiteAdaptation(false, sources, new Type[sources.length], null);
+        }
+
+        private boolean hasArgumentCasts() {
+            for (Type cast : argumentCasts) {
+                if (cast != null) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static boolean isReference(Type type) {
+            return type.getSort() == Type.OBJECT || type.getSort() == Type.ARRAY;
+        }
     }
 
     static Optional<Boolean> interfaceStatus(TransformContext context, String owner) {

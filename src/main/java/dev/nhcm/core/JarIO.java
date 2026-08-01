@@ -18,6 +18,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.jar.JarEntry;
@@ -83,9 +84,14 @@ public final class JarIO {
         int classCount = 0;
         int restoredClasses = 0;
         int legacyMaxsClasses = 0;
+        int strippedSignatures = 0;
         Set<String> written = new HashSet<>();
         try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(tempOutput))) {
             for (JarResource resource : context.resources()) {
+                if (isSignatureEntry(resource.entryName())) {
+                    strippedSignatures++;
+                    continue;
+                }
                 if (written.add(resource.entryName())) {
                     JarEntry entry = new JarEntry(resource.entryName());
                     out.putNextEntry(entry);
@@ -157,7 +163,29 @@ public final class JarIO {
         }
         context.log().info("Wrote jar entries: " + classCount + " classes, " + resourceCount
                 + " resources, " + legacyMaxsClasses + " legacy maxs writes, "
-                + restoredClasses + " safety restores");
+                + restoredClasses + " safety restores, " + strippedSignatures
+                + " stale signature files removed");
+        if (strippedSignatures > 0) {
+            context.note("Removed " + strippedSignatures
+                    + " stale JAR signature files after rewriting class bytes.");
+        }
+    }
+
+    static boolean isSignatureEntry(String entryName) {
+        if (entryName == null) {
+            return false;
+        }
+        String normalized = entryName.replace('\\', '/').toUpperCase(Locale.ROOT);
+        if (!normalized.startsWith("META-INF/")) {
+            return false;
+        }
+        String leaf = normalized.substring("META-INF/".length());
+        return !leaf.contains("/")
+                && (leaf.endsWith(".SF")
+                || leaf.endsWith(".RSA")
+                || leaf.endsWith(".DSA")
+                || leaf.endsWith(".EC")
+                || leaf.startsWith("SIG-"));
     }
 
     private static Path temporaryOutput(Path output) {
