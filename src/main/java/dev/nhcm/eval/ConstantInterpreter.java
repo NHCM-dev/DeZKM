@@ -6,6 +6,10 @@ import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.*;
 
+import javax.crypto.Cipher;
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.DESKeySpec;
+import javax.crypto.spec.IvParameterSpec;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
@@ -13,9 +17,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 public final class ConstantInterpreter implements Opcodes {
     private static final Object UNKNOWN = new Object();
@@ -23,6 +29,7 @@ public final class ConstantInterpreter implements Opcodes {
     private final TransformContext context;
     private final int maxSteps;
     private final MpcInterpreter mpc;
+    private final DesRegion des;
 
     public ConstantInterpreter(TransformContext context) {
         this(context, 200_000);
@@ -32,12 +39,41 @@ public final class ConstantInterpreter implements Opcodes {
         this.context = context;
         this.maxSteps = maxSteps;
         this.mpc = null;
+        this.des = null;
     }
 
     ConstantInterpreter(TransformContext context, MpcInterpreter mpc) {
         this.context = context;
         this.maxSteps = Integer.MAX_VALUE;
         this.mpc = mpc;
+        this.des = null;
+    }
+
+    private ConstantInterpreter(TransformContext context, DesRegion des) {
+        this.context = context;
+        this.maxSteps = 100_000;
+        this.mpc = null;
+        this.des = des;
+    }
+
+    public static Optional<Map<String, Object>> evaluateDesRegion(TransformContext context,
+                                                                  ClassNode owner, MethodNode fragment,
+                                                                  Map<Integer, Number> locals,
+                                                                  Map<String, Object> constants,
+                                                                  Set<MethodNode> decoders) {
+        DesRegion region = new DesRegion(fragment, locals, constants, decoders);
+        Result result = new ConstantInterpreter(context, region)
+                .execute(owner, fragment, new Object[0], false);
+        if (!result.completed || region.writes.values().stream().anyMatch(value -> !region.canEmit(value))) {
+            return Optional.empty();
+        }
+        Set<Object> arrays = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Object value : region.writes.values()) {
+            if (value != null && value.getClass().isArray() && !arrays.add(value)) {
+                return Optional.empty();
+            }
+        }
+        return Optional.of(region.writes);
     }
 
     public Result executeStaticInitializer(ClassNode owner) {
@@ -68,6 +104,9 @@ public final class ConstantInterpreter implements Opcodes {
 
     Result execute(ClassNode owner, MethodNode method, Object receiver, Object[] args, boolean allowStaticWrites) {
         State state = new State(owner, method, allowStaticWrites);
+        if (des != null && des.entry == method) {
+            des.locals.forEach((slot, value) -> state.locals[slot] = value);
+        }
         int local = ((method.access & ACC_STATIC) == 0) ? 1 : 0;
         if (local == 1 && mpc != null) {
             state.locals[0] = receiver;
@@ -87,6 +126,9 @@ public final class ConstantInterpreter implements Opcodes {
             while (pc >= 0 && pc < insns.length && steps++ < maxSteps) {
                 if (mpc != null) {
                     mpc.step();
+                }
+                if (des != null && --des.steps < 0) {
+                    stop();
                 }
                 AbstractInsnNode insn = insns[pc];
                 int next = pc + 1;
@@ -112,6 +154,13 @@ public final class ConstantInterpreter implements Opcodes {
                     case BIPUSH, SIPUSH -> state.push(((IntInsnNode) insn).operand);
                     case LDC -> {
                         Object constant = ((LdcInsnNode) insn).cst;
+                        if (des != null) {
+                            if (constant instanceof String string) {
+                                constant = des.intern(string);
+                            } else if (!(constant instanceof Number)) {
+                                stop();
+                            }
+                        }
                         state.push(mpc == null ? constant : mpc.literal(constant));
                     }
                     case ILOAD, FLOAD, ALOAD, LLOAD, DLOAD -> state.push(state.locals[((VarInsnNode) insn).var]);
@@ -162,7 +211,17 @@ public final class ConstantInterpreter implements Opcodes {
                         if (mpc != null) {
                             stop();
                         }
-                        state.push(new Object[arraySize(state)]);
+                        int size = arraySize(state);
+                        if (des != null) {
+                            String component = ((TypeInsnNode) insn).desc;
+                            state.push(switch (component) {
+                                case "java/lang/String" -> new String[size];
+                                case "java/lang/Integer" -> new Integer[size];
+                                default -> throw new Stopped();
+                            });
+                        } else {
+                            state.push(new Object[size]);
+                        }
                     }
                     case ARRAYLENGTH -> state.push(arrayLength(state.pop()));
                     case AALOAD -> {
@@ -190,6 +249,17 @@ public final class ConstantInterpreter implements Opcodes {
                             state.push(mpc.readField(field, null));
                             break;
                         }
+                        if (des != null) {
+                            if (!field.owner.equals(owner.name)) {
+                                stop();
+                            }
+                            String key = field.name + ":" + field.desc;
+                            if (!des.writes.containsKey(key) && !des.constants.containsKey(key)) {
+                                stop();
+                            }
+                            state.push(des.writes.getOrDefault(key, des.constants.get(key)));
+                            break;
+                        }
                         Optional<Object> known = context.knownValues().getStatic(field.owner, field.name, field.desc);
                         if (known.isPresent()) {
                             state.push(known.get());
@@ -206,6 +276,13 @@ public final class ConstantInterpreter implements Opcodes {
                         Object value = state.pop();
                         if (mpc != null) {
                             mpc.writeField(field, null, value);
+                        } else if (des != null) {
+                            value = normalize(value);
+                            if (!field.owner.equals(owner.name) || !isKnown(value)
+                                    || context.isFieldExcluded(field.owner, field.name, field.desc)) {
+                                stop();
+                            }
+                            des.writes.put(field.name + ":" + field.desc, value);
                         } else if (state.allowStaticWrites && isKnown(value)) {
                             context.knownValues().putStatic(field.owner, field.name, field.desc, cloneArrayIfNeeded(value));
                             state.changedFields.put(field.owner + "." + field.name + ":" + field.desc, value);
@@ -234,9 +311,18 @@ public final class ConstantInterpreter implements Opcodes {
                                 stop();
                             }
                             state.push(value);
+                        } else if (des != null) {
+                            Object value = state.pop();
+                            if (value != null && !matchesDesCast(value, ((TypeInsnNode) insn).desc)) {
+                                stop();
+                            }
+                            state.push(value);
                         }
                     }
                     case INSTANCEOF -> {
+                        if (des != null) {
+                            stop();
+                        }
                         Object value = state.pop();
                         state.push(mpc == null
                                 ? (value != null && value != UNKNOWN ? 1 : 0)
@@ -263,6 +349,9 @@ public final class ConstantInterpreter implements Opcodes {
                     case IF_ACMPEQ, IF_ACMPNE -> {
                         Object right = state.pop();
                         Object left = state.pop();
+                        if (des != null && (!isKnown(left) || !isKnown(right))) {
+                            stop();
+                        }
                         if (opcode == IF_ACMPEQ ? left == right : left != right) {
                             next = indexes.get(((JumpInsnNode) insn).label);
                         }
@@ -287,9 +376,15 @@ public final class ConstantInterpreter implements Opcodes {
                     }
                     case IRETURN, LRETURN, FRETURN, DRETURN, ARETURN -> {
                         Object returnValue = state.pop();
+                        if (des != null) {
+                            returnValue = normalize(returnValue);
+                        }
                         return new Result(true, isKnown(returnValue) ? returnValue : null, true, state.changedFields);
                     }
                     case RETURN -> {
+                        if (des != null && !state.stack.isEmpty()) {
+                            stop();
+                        }
                         return new Result(true, null, true, state.changedFields);
                     }
                     default -> stop();
@@ -309,6 +404,9 @@ public final class ConstantInterpreter implements Opcodes {
         int size = state.popInt();
         if (mpc != null) {
             mpc.reserve(size);
+        }
+        if (des != null) {
+            des.allocate(size);
         }
         return size;
     }
@@ -338,9 +436,13 @@ public final class ConstantInterpreter implements Opcodes {
 
         Object result;
         try {
-            result = mpc == null
-                    ? invokeKnown(state, owner, method, receiver, values)
-                    : mpc.invoke(method.getOpcode(), method.owner, method.name, method.desc, receiver, values);
+            if (mpc != null) {
+                result = mpc.invoke(method.getOpcode(), method.owner, method.name, method.desc, receiver, values);
+            } else if (des != null) {
+                result = invokeDes(state, owner, method, receiver, values);
+            } else {
+                result = invokeKnown(state, owner, method, receiver, values);
+            }
         } catch (Exception e) {
             stop();
             return;
@@ -349,6 +451,134 @@ public final class ConstantInterpreter implements Opcodes {
         Type returnType = Type.getReturnType(method.desc);
         if (returnType.getSort() != Type.VOID) {
             state.push(result);
+        }
+    }
+
+    private Object invokeDes(State state, ClassNode owner, MethodInsnNode method, Object receiver, Object[] args)
+            throws Exception {
+        receiver = normalize(receiver);
+        for (int i = 0; i < args.length; i++) {
+            args[i] = normalize(args[i]);
+        }
+        if (method.owner.equals(owner.name) && method.getOpcode() == INVOKESTATIC) {
+            MethodNode decoder = des.decoders.stream().filter(target -> target.name.equals(method.name)
+                    && target.desc.equals(method.desc)).findFirst().orElseThrow(Stopped::new);
+            Result result = executeMethod(owner, decoder, args);
+            if (!result.completed || !(result.returnValue instanceof String)) {
+                stop();
+            }
+            return result.returnValue;
+        }
+        String signature = method.owner + "." + method.name + method.desc;
+        return switch (signature) {
+            case "javax/crypto/Cipher.getInstance(Ljava/lang/String;)Ljavax/crypto/Cipher;" -> {
+                String algorithm = (String) args[0];
+                if (!algorithm.equals("DES/CBC/NoPadding") && !algorithm.equals("DES/CBC/PKCS5Padding")) {
+                    stop();
+                }
+                yield Cipher.getInstance(algorithm);
+            }
+            case "javax/crypto/SecretKeyFactory.getInstance(Ljava/lang/String;)Ljavax/crypto/SecretKeyFactory;" -> {
+                if (!"DES".equals(args[0])) {
+                    stop();
+                }
+                yield SecretKeyFactory.getInstance("DES");
+            }
+            case "javax/crypto/spec/DESKeySpec.<init>([B)V" -> {
+                ((NewObject) receiver).value = new DESKeySpec((byte[]) args[0]);
+                yield null;
+            }
+            case "javax/crypto/spec/IvParameterSpec.<init>([B)V" -> {
+                ((NewObject) receiver).value = new IvParameterSpec((byte[]) args[0]);
+                yield null;
+            }
+            case "javax/crypto/SecretKeyFactory.generateSecret(Ljava/security/spec/KeySpec;)Ljavax/crypto/SecretKey;" ->
+                    ((SecretKeyFactory) receiver).generateSecret((DESKeySpec) args[0]);
+            case "javax/crypto/Cipher.init(ILjava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;)V" -> {
+                if (!Integer.valueOf(Cipher.DECRYPT_MODE).equals(args[0])) {
+                    stop();
+                }
+                ((Cipher) receiver).init(Cipher.DECRYPT_MODE, (javax.crypto.SecretKey) args[1], (IvParameterSpec) args[2]);
+                yield null;
+            }
+            case "javax/crypto/Cipher.doFinal([B)[B" -> ((Cipher) receiver).doFinal((byte[]) args[0]);
+            case "java/lang/String.intern()Ljava/lang/String;" -> des.intern((String) receiver);
+            case "java/lang/String.getBytes(Ljava/lang/String;)[B" -> {
+                if (!"ISO-8859-1".equals(args[0]) && !"UTF-8".equals(args[0])) {
+                    stop();
+                }
+                yield invokeKnown(state, owner, method, receiver, args);
+            }
+            case "java/lang/String.<init>([BLjava/lang/String;)V" -> {
+                if (!"ISO-8859-1".equals(args[1]) && !"UTF-8".equals(args[1])) {
+                    stop();
+                }
+                yield invokeKnown(state, owner, method, receiver, args);
+            }
+            case "java/lang/String.length()I", "java/lang/String.charAt(I)C",
+                 "java/lang/String.substring(I)Ljava/lang/String;",
+                 "java/lang/String.substring(II)Ljava/lang/String;", "java/lang/String.toCharArray()[C",
+                 "java/lang/String.<init>([C)V", "java/lang/String.<init>([CII)V",
+                 "java/lang/Integer.valueOf(I)Ljava/lang/Integer;", "java/lang/Integer.intValue()I" ->
+                    invokeKnown(state, owner, method, receiver, args);
+            default -> unknownCall();
+        };
+    }
+
+    private static boolean matchesDesCast(Object value, String type) {
+        return switch (type) {
+            case "java/lang/String" -> value instanceof String;
+            case "java/lang/Integer" -> value instanceof Integer;
+            case "[B" -> value instanceof byte[];
+            case "[C" -> value instanceof char[];
+            case "[I" -> value instanceof int[];
+            case "[J" -> value instanceof long[];
+            case "[Ljava/lang/String;" -> value instanceof String[];
+            case "[Ljava/lang/Integer;" -> value instanceof Integer[];
+            default -> false;
+        };
+    }
+
+    private static final class DesRegion {
+        final MethodNode entry;
+        final Map<Integer, Number> locals;
+        final Map<String, Object> constants;
+        final Set<MethodNode> decoders;
+        final Map<String, Object> writes = new LinkedHashMap<>();
+        final Set<String> interned = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+        int steps = 100_000;
+        int allocations = 100_000;
+
+        DesRegion(MethodNode entry, Map<Integer, Number> locals, Map<String, Object> constants,
+                  Set<MethodNode> decoders) {
+            this.entry = entry;
+            this.locals = locals;
+            this.constants = constants;
+            this.decoders = decoders;
+        }
+
+        String intern(String string) {
+            String pooled = string.intern();
+            interned.add(pooled);
+            return pooled;
+        }
+
+        void allocate(int elements) {
+            if (elements < 0 || elements > 16_384 || (allocations -= elements) < 0) {
+                stop();
+            }
+        }
+
+        boolean canEmit(Object value) {
+            if (value instanceof String string) {
+                return string.length() <= 21_000 && interned.contains(string);
+            }
+            if (value instanceof String[] strings) {
+                return strings.length <= 256 && Arrays.stream(strings).allMatch(this::canEmit);
+            }
+            return value == null || value instanceof Number
+                    || value instanceof long[] longs && longs.length <= 256
+                    || value instanceof int[] ints && ints.length <= 256;
         }
     }
 

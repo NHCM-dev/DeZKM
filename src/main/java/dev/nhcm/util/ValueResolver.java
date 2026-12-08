@@ -99,6 +99,14 @@ public final class ValueResolver implements Opcodes {
         return null;
     }
 
+    public static Number numericLocalValue(Frame<BasicValue> frame, int slot) {
+        if (frame != null && slot >= 0 && slot < frame.getLocals()
+                && frame.getLocal(slot) instanceof NumericValue value) {
+            return value.constant;
+        }
+        return null;
+    }
+
     public static Map<AbstractInsnNode, Frame<BasicValue>> analyzeNumericStackOnProvenPaths(
             TransformContext context, String owner, MethodNode method, Map<Integer, Number> parameters) {
         return analyzeStackOnProvenPaths(context, owner, method, parameters, Map.of());

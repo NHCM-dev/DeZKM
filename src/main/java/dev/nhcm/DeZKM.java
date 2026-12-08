@@ -24,6 +24,8 @@ import dev.nhcm.transforms.ZkmKnownArrayInlineTransformer;
 import dev.nhcm.transforms.ZkmInlineFixpointTransformer;
 import dev.nhcm.transforms.ZkmLongMpcTransformer;
 import dev.nhcm.transforms.ZkmMpcHelperPruneTransformer;
+import dev.nhcm.transforms.ZkmGuardSplitTransformer;
+import dev.nhcm.transforms.ZkmSentinelCleanupTransformer;
 import dev.nhcm.transforms.ZkmMetadataRepairTransformer;
 import dev.nhcm.transforms.ZkmNumberTransformer;
 import dev.nhcm.transforms.ZkmStaticTailPruneTransformer;
@@ -41,7 +43,7 @@ import java.util.List;
 
 public class DeZKM
 {
-    public static final String VERSION = "0.7.0";
+    public static final String VERSION = "0.8.0";
 
     public static void main(String[] args)
     {
@@ -204,6 +206,10 @@ public class DeZKM
                 .add(options.closedWorld ? new ZkmDesInitializerPruneTransformer() : null)
                 .add(options.closedWorld ? new DeadZkmArtifactTransformer() : null)
                 .add(options.closedWorld ? new PeepholeCleanupTransformer() : null)
+                .add(options.cleanFlow ? new ZkmGuardSplitTransformer() : null)
+                .add(options.closedWorld ? new ZkmSentinelCleanupTransformer() : null)
+                .add(options.cleanFlow ? new ZkmExceptionTrapCleanupTransformer() : null)
+                .add(options.cleanFlow ? new PeepholeCleanupTransformer() : null)
                 .add(new ZkmMetadataRepairTransformer())
                 .add(new FinalValidationTransformer())
                 .add(options.closedWorld ? new ZkmMpcHelperPruneTransformer() : null);
