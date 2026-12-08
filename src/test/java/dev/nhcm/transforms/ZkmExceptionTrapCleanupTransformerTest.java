@@ -9,7 +9,9 @@ import org.objectweb.asm.tree.InsnNode;
 import org.objectweb.asm.tree.JumpInsnNode;
 import org.objectweb.asm.tree.LabelNode;
 import org.objectweb.asm.tree.MethodNode;
+import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.TryCatchBlockNode;
+import org.objectweb.asm.tree.VarInsnNode;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -45,6 +47,44 @@ class ZkmExceptionTrapCleanupTransformerTest implements Opcodes {
         assertTrue(new ZkmExceptionTrapCleanupTransformer().transform(context) > 0);
         assertTrue(method.tryCatchBlocks.isEmpty());
         assertEquals(0, countOpcode(method, ATHROW));
+        assertTrue(BytecodeValidator.validate(owner).isEmpty());
+    }
+
+    @Test
+    void recognizesPublicIdentityRethrowButKeepsSynchronizedHandlers() {
+        ClassNode owner = owner("test/PublicRethrow");
+        String exception = "java/lang/RuntimeException";
+        String descriptor = "(L" + exception + ";)L" + exception + ";";
+        for (int extraAccess : new int[]{0, ACC_SYNCHRONIZED}) {
+            String helperName = extraAccess == 0 ? "plain" : "locked";
+            MethodNode identity = new MethodNode(ACC_PUBLIC | ACC_STATIC | extraAccess,
+                    helperName, descriptor, null, null);
+            identity.instructions.add(new VarInsnNode(ALOAD, 0));
+            identity.instructions.add(new InsnNode(ARETURN));
+            identity.maxLocals = 1;
+            identity.maxStack = 1;
+            owner.methods.add(identity);
+
+            MethodNode caller = new MethodNode(ACC_STATIC, "call" + helperName, "()V", null, null);
+            LabelNode start = new LabelNode();
+            LabelNode end = new LabelNode();
+            LabelNode handler = new LabelNode();
+            caller.instructions.add(start);
+            caller.instructions.add(new MethodInsnNode(INVOKESTATIC, "test/Dependency", "work", "()V", false));
+            caller.instructions.add(new InsnNode(RETURN));
+            caller.instructions.add(end);
+            caller.instructions.add(handler);
+            caller.instructions.add(new MethodInsnNode(INVOKESTATIC, owner.name, helperName, descriptor, false));
+            caller.instructions.add(new InsnNode(ATHROW));
+            caller.tryCatchBlocks.add(new TryCatchBlockNode(start, end, handler, exception));
+            caller.maxStack = 1;
+            owner.methods.add(caller);
+        }
+        TransformContext context = TransformerTestSupport.context(owner);
+        new ZkmExceptionTrapCleanupTransformer().transform(context);
+
+        assertEquals(0, owner.methods.get(1).tryCatchBlocks.size());
+        assertEquals(1, owner.methods.get(3).tryCatchBlocks.size());
         assertTrue(BytecodeValidator.validate(owner).isEmpty());
     }
 

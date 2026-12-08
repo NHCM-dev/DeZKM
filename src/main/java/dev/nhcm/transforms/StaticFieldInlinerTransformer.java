@@ -15,6 +15,16 @@ import org.objectweb.asm.tree.MethodNode;
 import java.util.Optional;
 
 public final class StaticFieldInlinerTransformer implements Transformer, Opcodes {
+    private final boolean includeMpcKeys;
+
+    public StaticFieldInlinerTransformer() {
+        this(false);
+    }
+
+    public StaticFieldInlinerTransformer(boolean includeMpcKeys) {
+        this.includeMpcKeys = includeMpcKeys;
+    }
+
     @Override
     public String name() {
         return "static-field-inline";
@@ -30,7 +40,7 @@ public final class StaticFieldInlinerTransformer implements Transformer, Opcodes
             }
             for (MethodNode method : jarClass.node().methods) {
                 if (context.isMethodExcluded(jarClass.node(), method)
-                        || method.name.equals("<clinit>")) {
+                        || method.name.equals("<clinit>") && !includeMpcKeys) {
                     continue;
                 }
                 for (AbstractInsnNode insn : method.instructions.toArray()) {
@@ -44,6 +54,11 @@ public final class StaticFieldInlinerTransformer implements Transformer, Opcodes
                         continue;
                     }
                     if (!safeConstantField(context, usage, field)) {
+                        continue;
+                    }
+                    if (method.name.equals("<clinit>")
+                            && (usage.fieldWrites(field.owner, field.name, field.desc) != 0
+                                || constantValue(context, field).isEmpty())) {
                         continue;
                     }
                     Optional<Object> known = context.knownValues().getStatic(field.owner, field.name, field.desc);
@@ -77,7 +92,7 @@ public final class StaticFieldInlinerTransformer implements Transformer, Opcodes
         });
     }
 
-    private static boolean safeConstantField(TransformContext context,
+    private boolean safeConstantField(TransformContext context,
                                              ReferenceCounter.Usage usage,
                                              FieldInsnNode reference) {
         if (usage.fieldWrites(reference.owner, reference.name, reference.desc) > 1) {
@@ -86,7 +101,10 @@ public final class StaticFieldInlinerTransformer implements Transformer, Opcodes
         return context.findClass(reference.owner).map(owner -> {
             for (FieldNode field : owner.fields) {
                 if (field.name.equals(reference.name) && field.desc.equals(reference.desc)) {
-                    return (field.access & ACC_PRIVATE) != 0 && (field.access & ACC_STATIC) != 0;
+                    return (field.access & ACC_STATIC) != 0 && (field.access & ACC_VOLATILE) == 0
+                            && ((field.access & ACC_PRIVATE) != 0
+                                || includeMpcKeys && context.options().closedWorld
+                                && context.isMpcKeyField(reference.owner, reference.name, reference.desc));
                 }
             }
             return false;

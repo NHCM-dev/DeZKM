@@ -16,10 +16,11 @@ import org.objectweb.asm.tree.VarInsnNode;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ZkmLongMpcTransformerTest implements Opcodes {
     @Test
-    void executesMpcFieldsThroughASanitizedParentHierarchy() {
+    void interpretsMpcFieldsThroughASanitizedParentHierarchy() {
         ClassNode decrypter = decrypterInterface();
         ClassNode implementation = decrypterImplementation();
         ClassNode factory = statefulFactory();
@@ -27,6 +28,7 @@ class ZkmLongMpcTransformerTest implements Opcodes {
         ClassNode child = target("test/MpcChild", "test/MpcParent", "childValue", false);
         TransformContext context = TransformerTestSupport.context(
                 child, parent, factory, implementation, decrypter);
+        context.options().executeIsolatedCode = false;
 
         assertEquals(2, new ZkmLongMpcTransformer().transform(context));
         assertEquals(101L, context.knownValues()
@@ -43,6 +45,7 @@ class ZkmLongMpcTransformerTest implements Opcodes {
         ClassNode target = nullContextTarget();
         TransformContext context = TransformerTestSupport.context(
                 target, factory, implementation, decrypter);
+        context.options().executeIsolatedCode = false;
 
         assertEquals(1, new ZkmLongMpcTransformer().transform(context));
         assertEquals(101L, context.knownValues()
@@ -58,6 +61,7 @@ class ZkmLongMpcTransformerTest implements Opcodes {
         ClassNode second = target("test/SecondMpcTarget", "java/lang/Object", "value", false);
         TransformContext context = TransformerTestSupport.context(
                 first, second, factory, implementation, decrypter);
+        context.options().executeIsolatedCode = false;
 
         assertEquals(2, new ZkmLongMpcTransformer().transform(context));
         assertEquals(101L, context.knownValues()
@@ -75,6 +79,7 @@ class ZkmLongMpcTransformerTest implements Opcodes {
         ClassNode child = target("test/LocalMpcChild", parent.name, "value", false);
         TransformContext context = TransformerTestSupport.context(
                 child, parent, factory, implementation, decrypter);
+        context.options().executeIsolatedCode = false;
 
         assertEquals(2, new ZkmLongMpcTransformer().transform(context));
         assertEquals(102L, context.knownValues()
@@ -82,6 +87,22 @@ class ZkmLongMpcTransformerTest implements Opcodes {
         MethodNode clinit = parent.methods.get(0);
         assertFalse(hasCall(clinit, "test/MpcFactory", "create"));
         assertEquals(101L, firstLongConstant(clinit));
+    }
+
+    @Test
+    void leavesMpcCallsThatReadRuntimeStateInStaticMode() {
+        ClassNode factory = statefulFactory();
+        MethodNode create = factory.methods.get(0);
+        create.instructions.insert(new InsnNode(POP2));
+        create.instructions.insert(new MethodInsnNode(INVOKESTATIC, "java/lang/System", "nanoTime", "()J", false));
+        ClassNode target = nullContextTarget();
+        TransformContext context = TransformerTestSupport.context(
+                target, factory, decrypterImplementation(), decrypterInterface());
+        context.options().executeIsolatedCode = false;
+
+        assertEquals(0, new ZkmLongMpcTransformer().transform(context));
+        assertTrue(context.knownValues().getStatic(target.name, "value", "J").isEmpty());
+        assertTrue(hasCall(target.methods.get(0), factory.name, "create"));
     }
 
     private static ClassNode decrypterInterface() {

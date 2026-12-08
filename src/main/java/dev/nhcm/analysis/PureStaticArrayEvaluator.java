@@ -95,7 +95,7 @@ public final class PureStaticArrayEvaluator implements Opcodes {
                 return PolicyResult.rejected("dynamic invocation or multidimensional arrays are not allowed");
             }
             if (insn instanceof MethodInsnNode call) {
-                if (!isAllowedCall(call)) {
+                if (!isDesPoolCall(call)) {
                     return PolicyResult.rejected("call outside the pure DES policy: "
                             + call.owner + "." + call.name + call.desc);
                 }
@@ -169,7 +169,7 @@ public final class PureStaticArrayEvaluator implements Opcodes {
         return false;
     }
 
-    private static boolean isAllowedCall(MethodInsnNode call) {
+    public static boolean isDesPoolCall(MethodInsnNode call) {
         String key = call.owner + "." + call.name + call.desc;
         return switch (key) {
             case "javax/crypto/Cipher.getInstance(Ljava/lang/String;)Ljavax/crypto/Cipher;",

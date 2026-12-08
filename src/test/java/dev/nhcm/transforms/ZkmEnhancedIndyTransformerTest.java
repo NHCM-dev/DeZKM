@@ -11,6 +11,8 @@ import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.FieldNode;
 import org.objectweb.asm.tree.InsnNode;
+import org.objectweb.asm.tree.JumpInsnNode;
+import org.objectweb.asm.tree.LabelNode;
 import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
@@ -74,6 +76,54 @@ class ZkmEnhancedIndyTransformerTest implements Opcodes {
         TransformContext context = TransformerTestSupport.context(owner);
         context.knownValues().putStatic(owner.name, "pool", "[J",
                 new long[]{encryptLong(7L, KEY)});
+
+        assertEquals(0, new ZkmEnhancedIndyTransformer().transform(context));
+        assertTrue(hasCall(caller, owner.name, "decrypt", "(IJ)I"));
+        assertTrue(BytecodeValidator.validate(owner).isEmpty());
+    }
+
+    @Test
+    void restoresAStackArgumentAcrossAnInterveningCall() throws Exception {
+        ClassNode owner = owner();
+        MethodNode caller = new MethodNode(ACC_PUBLIC | ACC_STATIC, "value", "()I", null, null);
+        caller.instructions.add(AsmHelper.pushConstant((int) (KEY & MASK) ^ SALT));
+        caller.instructions.add(new MethodInsnNode(INVOKESTATIC, "java/lang/System", "nanoTime", "()J", false));
+        caller.instructions.add(new InsnNode(POP2));
+        caller.instructions.add(new LdcInsnNode(KEY));
+        caller.instructions.add(new MethodInsnNode(INVOKESTATIC, owner.name, "decrypt", "(IJ)I", false));
+        caller.instructions.add(new InsnNode(IRETURN));
+        caller.maxStack = 3;
+        owner.methods.add(caller);
+        TransformContext context = TransformerTestSupport.context(owner);
+        context.knownValues().putStatic(owner.name, "pool", "[J", new long[]{encryptLong(913, KEY)});
+
+        assertEquals(1, new ZkmEnhancedIndyTransformer().transform(context));
+        assertTrue(hasCall(caller, "java/lang/System", "nanoTime", "()J"));
+        assertTrue(hasInt(caller, 913));
+        assertTrue(BytecodeValidator.validate(owner).isEmpty());
+    }
+
+    @Test
+    void retainsCallsWhenDifferentKeysReachTheSameInstruction() throws Exception {
+        ClassNode owner = owner();
+        MethodNode caller = new MethodNode(ACC_PUBLIC | ACC_STATIC, "value", "(Z)I", null, null);
+        LabelNode second = new LabelNode();
+        LabelNode join = new LabelNode();
+        caller.instructions.add(AsmHelper.pushConstant((int) (KEY & MASK) ^ SALT));
+        caller.instructions.add(new VarInsnNode(ILOAD, 0));
+        caller.instructions.add(new JumpInsnNode(IFEQ, second));
+        caller.instructions.add(new LdcInsnNode(KEY));
+        caller.instructions.add(new JumpInsnNode(GOTO, join));
+        caller.instructions.add(second);
+        caller.instructions.add(new LdcInsnNode(KEY ^ 1L));
+        caller.instructions.add(join);
+        caller.instructions.add(new MethodInsnNode(INVOKESTATIC, owner.name, "decrypt", "(IJ)I", false));
+        caller.instructions.add(new InsnNode(IRETURN));
+        caller.maxLocals = 1;
+        caller.maxStack = 3;
+        owner.methods.add(caller);
+        TransformContext context = TransformerTestSupport.context(owner);
+        context.knownValues().putStatic(owner.name, "pool", "[J", new long[]{encryptLong(913, KEY)});
 
         assertEquals(0, new ZkmEnhancedIndyTransformer().transform(context));
         assertTrue(hasCall(caller, owner.name, "decrypt", "(IJ)I"));

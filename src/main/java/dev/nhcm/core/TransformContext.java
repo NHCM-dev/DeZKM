@@ -31,7 +31,12 @@ public final class TransformContext {
     private final Set<String> zkmArtifactFields = new LinkedHashSet<>();
     private final Set<String> zkmArtifactFieldPatterns = new LinkedHashSet<>();
     private final Set<String> zkmArtifactMethods = new LinkedHashSet<>();
+    private final Set<String> generatedHelpers = new LinkedHashSet<>();
+    private final Set<String> generatedDesOwners = new LinkedHashSet<>();
+    private final Set<String> mpcHelperClasses = new LinkedHashSet<>();
+    private final Set<String> mpcKeyFields = new LinkedHashSet<>();
     private final Set<String> rebuiltStaticPoolClasses = new LinkedHashSet<>();
+    private final Map<String, Object> controlFields = new LinkedHashMap<>();
 
     public TransformContext(Path input,
                             Path output,
@@ -119,6 +124,47 @@ public final class TransformContext {
 
     public boolean isZkmArtifactMethod(String owner, String name, String desc) {
         return zkmArtifactMethods.contains(owner + "." + name + desc);
+    }
+
+    public void markGeneratedHelper(String owner, MethodNode method) {
+        generatedHelpers.add(owner + "." + method.name + method.desc);
+    }
+
+    public boolean isGeneratedHelper(String owner, MethodNode method) {
+        return generatedHelpers.contains(owner + "." + method.name + method.desc);
+    }
+
+    public void markGeneratedDesOwner(String owner) {
+        generatedDesOwners.add(owner);
+    }
+
+    public boolean hasGeneratedDes(String owner) {
+        return generatedDesOwners.contains(owner);
+    }
+
+    public void markMpcHelperClasses(Collection<String> classNames) {
+        mpcHelperClasses.addAll(classNames);
+    }
+
+    public Set<String> mpcHelperClasses() {
+        return Set.copyOf(mpcHelperClasses);
+    }
+
+    public void markMpcKeyField(String owner, String name, String desc) {
+        mpcKeyFields.add(KnownValueStore.fieldKey(owner, name, desc));
+        markZkmArtifactField(owner, name, desc);
+    }
+
+    public boolean isMpcKeyField(String owner, String name, String desc) {
+        return mpcKeyFields.contains(KnownValueStore.fieldKey(owner, name, desc));
+    }
+
+    public boolean recordControlField(String fieldKey, Object value) {
+        return controlFields.putIfAbsent(fieldKey, value) == null;
+    }
+
+    public Map<String, Object> controlFields() {
+        return java.util.Collections.unmodifiableMap(controlFields);
     }
 
     public void markStaticPoolsRebuilt(String owner) {

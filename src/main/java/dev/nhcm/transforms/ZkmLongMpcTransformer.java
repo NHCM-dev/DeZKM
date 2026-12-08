@@ -3,6 +3,7 @@ package dev.nhcm.transforms;
 import dev.nhcm.core.JarClass;
 import dev.nhcm.core.TransformContext;
 import dev.nhcm.core.Transformer;
+import dev.nhcm.eval.MpcInterpreter;
 import dev.nhcm.util.AsmHelper;
 import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Opcodes;
@@ -27,10 +28,12 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 
 /**
- * Executes ZKM MPC long initializers in an isolated, sanitized class hierarchy.
+ * Interprets ZKM MPC long keys and can fall back to isolated JVM evaluation
+ * for helpers outside the interpreter's model.
  * The factory behind these initializers is stateful. Each target therefore gets
  * a fresh loader, while that target and its parents share the loader and follow
  * normal JVM parent-first initialization. This preserves superclass state without
@@ -44,45 +47,38 @@ public final class ZkmLongMpcTransformer implements Transformer, Opcodes {
 
     @Override
     public int transform(TransformContext context) {
-        if (!context.options().executeIsolatedCode) {
-            context.note("Skipped long MPC decrypter execution because --no-execute was used.");
-            return 0;
-        }
-
         Map<String, TargetClass> targets = collectTargets(context);
         if (targets.isEmpty()) {
             return 0;
         }
 
-        Map<String, byte[]> isolatedBytes = new HashMap<>(context.originalClassBytes());
-        Set<String> sanitizedClasses = collectSanitizedHierarchy(context, targets.keySet());
-        for (String owner : sanitizedClasses) {
-            Optional<ClassNode> node = context.findClass(owner);
-            if (node.isEmpty()) {
-                continue;
-            }
-            List<Pattern> patterns = targets.containsKey(owner)
-                    ? targets.get(owner).patterns
-                    : List.of();
-            isolatedBytes.put(owner, sanitizedClassBytes(node.get(), patterns));
-        }
-
         Map<String, Long> values = new LinkedHashMap<>();
-        int initializedClasses = 0;
+        List<TargetClass> unresolved = new ArrayList<>();
+        Set<String> failures = new LinkedHashSet<>();
+        MpcInterpreter interpreter = new MpcInterpreter(context);
         for (TargetClass target : targets.values()) {
-            try {
-                IsolatedJarLoader loader = new IsolatedJarLoader(isolatedBytes);
-                Class<?> runtimeClass = Class.forName(target.owner.replace('/', '.'), true, loader);
-                initializedClasses++;
+            interpreter.reset();
+            Map<String, Long> localValues = new LinkedHashMap<>();
+            if (interpretHierarchy(context, targets, target.owner, interpreter, localValues, new HashSet<>())) {
+                context.markMpcHelperClasses(interpreter.visitedHelpers());
                 for (Pattern pattern : target.patterns) {
-                    Field field = runtimeClass.getDeclaredField(pattern.runtimeFieldName);
-                    field.setAccessible(true);
-                    values.put(pattern.valueKey, field.getLong(null));
+                    values.put(pattern.valueKey, localValues.get(pattern.valueKey));
                 }
-            } catch (Throwable throwable) {
-                context.note("Long MPC hierarchy execution failed for " + target.owner + ": "
-                        + rootCauseName(throwable) + "; kept its original initializer.");
+            } else {
+                unresolved.add(target);
+                if (failures.size() < 8) {
+                    failures.add(interpreter.failure());
+                }
             }
+        }
+        int interpretedClasses = targets.size() - unresolved.size();
+        if (!unresolved.isEmpty() && context.options().verbose) {
+            context.note("ZKM long MPC static evaluation could not resolve " + unresolved.size()
+                    + " target hierarchies: " + String.join(", ", failures) + ".");
+        }
+        int initializedClasses = 0;
+        if (!unresolved.isEmpty() && context.options().executeIsolatedCode) {
+            initializedClasses = evaluateOnJvm(context, targets, unresolved, values);
         }
 
         int changes = 0;
@@ -96,7 +92,7 @@ public final class ZkmLongMpcTransformer implements Transformer, Opcodes {
                 }
                 if (pattern.put != null) {
                     context.knownValues().putStatic(pattern.put.owner, pattern.put.name, pattern.put.desc, value);
-                    context.markZkmArtifactField(pattern.put.owner, pattern.put.name, pattern.put.desc);
+                    context.markMpcKeyField(pattern.put.owner, pattern.put.name, pattern.put.desc);
                     fieldChanges++;
                 } else {
                     localChanges++;
@@ -111,10 +107,72 @@ public final class ZkmLongMpcTransformer implements Transformer, Opcodes {
 
         if (context.options().verbose && changes > 0) {
             context.note("ZKM long MPC: restored " + fieldChanges + " fields and "
-                    + localChanges + " local keys after initializing " + initializedClasses
-                    + " isolated target hierarchies.");
+                    + localChanges + " local keys (static target hierarchies=" + interpretedClasses
+                    + ", JVM target hierarchies=" + initializedClasses + ").");
         }
         return changes;
+    }
+
+    private static boolean interpretHierarchy(TransformContext context, Map<String, TargetClass> targets,
+                                              String owner, MpcInterpreter interpreter,
+                                              Map<String, Long> values, Set<String> seen) {
+        ClassNode node = context.findClass(owner).orElse(null);
+        if (node == null) {
+            return true;
+        }
+        if (seen.size() >= 64 || !seen.add(owner)) {
+            return false;
+        }
+        if (node.superName != null && !interpretHierarchy(context, targets, node.superName, interpreter, values, seen)) {
+            return false;
+        }
+        TargetClass target = targets.get(owner);
+        if (target != null) {
+            for (Pattern pattern : target.patterns) {
+                Type lookupClass = switch (pattern.contextArgument.kind) {
+                    case LOOKUP_CLASS -> Type.getObjectType(owner);
+                    case CLASS_LITERAL -> pattern.contextArgument.classLiteral;
+                    case NULL -> null;
+                };
+                OptionalLong result = interpreter.decrypt(pattern.create, pattern.decrypt,
+                        pattern.key1, pattern.key2, lookupClass, pattern.decryptKey);
+                if (result.isEmpty()) {
+                    return false;
+                }
+                long value = result.getAsLong();
+                values.put(pattern.valueKey, pattern.postXor == null ? value : value ^ pattern.postXor);
+            }
+        }
+        return true;
+    }
+
+    private static int evaluateOnJvm(TransformContext context, Map<String, TargetClass> targets,
+                                     List<TargetClass> unresolved, Map<String, Long> values) {
+        Map<String, byte[]> isolatedBytes = new HashMap<>(context.originalClassBytes());
+        for (String owner : collectSanitizedHierarchy(context, targets.keySet())) {
+            context.findClass(owner).ifPresent(node -> isolatedBytes.put(owner, sanitizedClassBytes(
+                    node, targets.containsKey(owner) ? targets.get(owner).patterns : List.of())));
+        }
+
+        int initialized = 0;
+        for (TargetClass target : unresolved) {
+            Map<String, Long> localValues = new LinkedHashMap<>();
+            try {
+                IsolatedJarLoader loader = new IsolatedJarLoader(isolatedBytes);
+                Class<?> runtimeClass = Class.forName(target.owner.replace('/', '.'), true, loader);
+                for (Pattern pattern : target.patterns) {
+                    Field field = runtimeClass.getDeclaredField(pattern.runtimeFieldName);
+                    field.setAccessible(true);
+                    localValues.put(pattern.valueKey, field.getLong(null));
+                }
+                values.putAll(localValues);
+                initialized++;
+            } catch (Throwable throwable) {
+                context.note("Long MPC hierarchy execution failed for " + target.owner + ": "
+                        + rootCauseName(throwable) + "; kept its original initializer.");
+            }
+        }
+        return initialized;
     }
 
     private static Map<String, TargetClass> collectTargets(TransformContext context) {

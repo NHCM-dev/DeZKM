@@ -1,41 +1,43 @@
 package dev.nhcm.transforms;
 
+import dev.nhcm.analysis.ControlAccessor;
 import dev.nhcm.analysis.ReferenceCounter;
 import dev.nhcm.core.JarClass;
 import dev.nhcm.core.TransformContext;
 import dev.nhcm.core.Transformer;
+import dev.nhcm.util.AsmHelper;
+import dev.nhcm.util.ValueResolver;
 import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.FieldNode;
-import org.objectweb.asm.tree.InsnNode;
+import org.objectweb.asm.tree.InvokeDynamicInsnNode;
 import org.objectweb.asm.tree.JumpInsnNode;
-import org.objectweb.asm.tree.LabelNode;
 import org.objectweb.asm.tree.LookupSwitchInsnNode;
+import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.TableSwitchInsnNode;
-import org.objectweb.asm.tree.TryCatchBlockNode;
+import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
-import org.objectweb.asm.tree.analysis.Analyzer;
-import org.objectweb.asm.tree.analysis.AnalyzerException;
+import org.objectweb.asm.tree.analysis.BasicValue;
 import org.objectweb.asm.tree.analysis.Frame;
-import org.objectweb.asm.tree.analysis.SourceInterpreter;
-import org.objectweb.asm.tree.analysis.SourceValue;
 
+import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
-import java.util.Iterator;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-/**
- * Finds ZKM's mutually guarded integer sentinels. These fields start at the JVM
- * default zero and can only be written on a path guarded by another non-zero
- * sentinel in the same closed set, so zero is an inductive invariant.
- */
+/** Proves inductive invariants for the static fields that ZKM uses for opaque branches. */
 public final class ZkmControlFieldTransformer implements Transformer, Opcodes {
+    private static final Set<String> SAFE_PREFIX_TYPES = Set.of(
+            "java/util/HashMap", "java/util/LinkedHashMap", "java/util/ArrayList", "java/util/HashSet",
+            "java/util/Random");
+
     @Override
     public String name() {
         return "zkm-control-fields";
@@ -43,301 +45,276 @@ public final class ZkmControlFieldTransformer implements Transformer, Opcodes {
 
     @Override
     public int transform(TransformContext context) {
+        if (!context.options().cleanFlow) {
+            return 0;
+        }
+        int normalized = context.options().closedWorld ? normalizeSelfInitializers(context) : 0;
         ReferenceCounter.Usage usage = ReferenceCounter.scan(context);
-        Map<String, Candidate> candidates = collectCandidates(context, usage);
-        if (candidates.isEmpty()) {
-            return 0;
-        }
-        if (context.options().debug) {
-            context.log().debug("ZKM control-field candidates: " + candidates.keySet());
-        }
-
-        boolean changed;
-        do {
-            changed = false;
-            Iterator<Map.Entry<String, Candidate>> iterator = candidates.entrySet().iterator();
-            while (iterator.hasNext()) {
-                Candidate candidate = iterator.next().getValue();
-                if (!allWritesGuarded(context, candidate, candidates.keySet())) {
-                    iterator.remove();
-                    changed = true;
-                }
-            }
-        } while (changed && !candidates.isEmpty());
-
-        if (candidates.isEmpty()) {
-            return 0;
-        }
-
-        int replacements = 0;
+        Map<String, List<Site>> stores = new HashMap<>();
+        Map<String, List<Site>> calls = new HashMap<>();
         for (JarClass jarClass : context.classes()) {
-            if (context.isClassExcluded(jarClass)) {
-                continue;
-            }
             for (MethodNode method : jarClass.node().methods) {
-                if (context.isMethodExcluded(jarClass.node(), method)) {
-                    continue;
-                }
-                for (AbstractInsnNode insn : method.instructions.toArray()) {
-                    if (!(insn instanceof FieldInsnNode field)
-                            || field.getOpcode() != GETSTATIC
-                            || !candidates.containsKey(fieldKey(field.owner, field.name, field.desc))
-                            || context.isFieldExcluded(field.owner, field.name, field.desc)) {
-                        continue;
+                for (AbstractInsnNode insn : method.instructions) {
+                    if (insn instanceof FieldInsnNode field && insn.getOpcode() == PUTSTATIC) {
+                        stores.computeIfAbsent(fieldKey(field), ignored -> new ArrayList<>())
+                                .add(new Site(jarClass.node().name, method, insn));
+                    } else if (insn instanceof MethodInsnNode call && insn.getOpcode() == INVOKESTATIC) {
+                        String key = ReferenceCounter.methodKey(call.owner, call.name, call.desc);
+                        calls.computeIfAbsent(key, ignored -> new ArrayList<>())
+                                .add(new Site(jarClass.node().name, method, insn));
                     }
-                    method.instructions.set(field, new InsnNode(ICONST_0));
-                    replacements++;
                 }
             }
         }
 
-        for (Candidate candidate : candidates.values()) {
-            context.markZkmArtifactField(candidate.owner, candidate.name, candidate.desc);
-            context.knownValues().putStatic(candidate.owner, candidate.name, candidate.desc, 0);
-        }
-        if (context.options().verbose) {
-            context.note("ZKM control fields: proved " + candidates.size()
-                    + " mutually guarded zero sentinels and replaced " + replacements + " reads.");
-        }
-        return replacements;
-    }
-
-    private static Map<String, Candidate> collectCandidates(TransformContext context,
-                                                             ReferenceCounter.Usage usage) {
-        Map<String, Candidate> result = new LinkedHashMap<>();
+        Map<String, List<Site>> candidates = new LinkedHashMap<>();
+        Map<String, Object> assumptions = new LinkedHashMap<>();
         for (JarClass jarClass : context.classes()) {
             ClassNode owner = jarClass.node();
-            if (context.isClassExcluded(jarClass)) {
-                continue;
-            }
             for (FieldNode field : owner.fields) {
-                if ((field.access & ACC_STATIC) == 0
-                        || (field.access & ACC_FINAL) != 0
-                        || !field.desc.equals("I")
-                        || field.value != null
-                        || field.name.length() > 2
-                        || context.isFieldExcluded(owner, field)
-                        || hasClinitWrite(owner, field)) {
+                String key = ReferenceCounter.fieldKey(owner.name, field.name, field.desc);
+                List<Site> writes = stores.getOrDefault(key, List.of());
+                if (!eligible(context, usage, owner, field, writes)) {
                     continue;
                 }
-                int reads = usage.fieldReads(owner.name, field.name, field.desc);
-                int writes = usage.fieldWrites(owner.name, field.name, field.desc);
-                if (reads < 2 || writes > 8) {
+                List<Site> origins = actualWrites(context, usage, writes, calls);
+                if (origins == null) {
                     continue;
                 }
-                Candidate candidate = new Candidate(owner.name, field.name, field.desc);
-                result.put(fieldKey(owner.name, field.name, field.desc), candidate);
-            }
-        }
-        return result;
-    }
-
-    private static boolean hasClinitWrite(ClassNode owner, FieldNode field) {
-        for (MethodNode method : owner.methods) {
-            if (!method.name.equals("<clinit>") || !method.desc.equals("()V")) {
-                continue;
-            }
-            for (AbstractInsnNode insn : method.instructions.toArray()) {
-                if (insn instanceof FieldInsnNode write
-                        && write.getOpcode() == PUTSTATIC
-                        && write.owner.equals(owner.name)
-                        && write.name.equals(field.name)
-                        && write.desc.equals(field.desc)) {
-                    return true;
+                Object initial = initialValue(context, owner.name, field, key, origins);
+                if (initial != null) {
+                    candidates.put(key, origins);
+                    assumptions.put(key, initial);
                 }
             }
         }
-        return false;
-    }
-
-    private static boolean allWritesGuarded(TransformContext context,
-                                            Candidate candidate,
-                                            Set<String> candidates) {
-        for (JarClass jarClass : context.classes()) {
-            if (context.isClassExcluded(jarClass)) {
-                continue;
-            }
-            for (MethodNode method : jarClass.node().methods) {
-                if (context.isMethodExcluded(jarClass.node(), method)) {
-                    continue;
-                }
-                for (AbstractInsnNode insn : method.instructions.toArray()) {
-                    if (insn instanceof FieldInsnNode write
-                            && write.getOpcode() == PUTSTATIC
-                            && write.owner.equals(candidate.owner)
-                            && write.name.equals(candidate.name)
-                            && write.desc.equals(candidate.desc)
-                            && !isGuardedWrite(context, jarClass.node().name, method, write, candidates)) {
+        while (!assumptions.isEmpty()) {
+            Map<MethodNode, Map<AbstractInsnNode, Frame<BasicValue>>> analyses = new IdentityHashMap<>();
+            List<String> rejected = new ArrayList<>();
+            for (Map.Entry<String, Object> known : assumptions.entrySet()) {
+                for (Site write : candidates.get(known.getKey())) {
+                    Map<AbstractInsnNode, Frame<BasicValue>> frames = analyses.computeIfAbsent(write.method,
+                            ignored -> ValueResolver.analyzeStackOnProvenPaths(
+                                    context, write.owner, write.method, Map.of(), assumptions));
+                    Frame<BasicValue> frame = frames.get(write.instruction);
+                    if (!frames.containsKey(write.instruction)
+                            || frame != null && !matches(known.getValue(), frame)) {
                         if (context.options().debug) {
-                            context.log().debug("Rejected ZKM control field " + candidate.owner + "."
-                                    + candidate.name + candidate.desc + ": unguarded write in "
-                                    + jarClass.node().name + "." + method.name + method.desc);
+                            context.log().debug("Control field " + known.getKey() + " rejected at "
+                                    + write.owner + "." + write.method.name + write.method.desc);
                         }
-                        return false;
+                        rejected.add(known.getKey());
+                        break;
                     }
                 }
+            }
+            if (rejected.isEmpty()) {
+                break;
+            }
+            rejected.forEach(assumptions::remove);
+        }
+
+        int changes = 0;
+        for (Map.Entry<String, Object> known : assumptions.entrySet()) {
+            if (context.recordControlField(known.getKey(), known.getValue())) {
+                changes++;
+            }
+        }
+        if (changes != 0 && context.options().verbose) {
+            context.note("ZKM control fields: proved " + changes + " static field invariants: " + assumptions + ".");
+        }
+        if (normalized != 0 && context.options().verbose) {
+            context.note("ZKM control fields: simplified " + normalized + " self-guarded boolean initializers.");
+        }
+        return changes + normalized;
+    }
+
+    private static int normalizeSelfInitializers(TransformContext context) {
+        int changes = 0;
+        for (JarClass jar : context.classes()) {
+            ClassNode owner = jar.node();
+            MethodNode clinit = context.findMethod(owner.name, "<clinit>", "()V").orElse(null);
+            if (clinit == null || context.isMethodExcluded(owner, clinit)
+                    || clinit.tryCatchBlocks != null && !clinit.tryCatchBlocks.isEmpty()) {
+                continue;
+            }
+            List<AbstractInsnNode> code = AsmHelper.realInstructions(clinit);
+            if (code.size() < 5 || !(code.get(1) instanceof JumpInsnNode skip)
+                    || (skip.getOpcode() != IFEQ && skip.getOpcode() != IFNE)
+                    || AsmHelper.intValue(code.get(2)).orElse(-1) != 1
+                    || AsmHelper.nextReal(skip.label) != code.get(4)) {
+                continue;
+            }
+            ControlAccessor read = null;
+            if (code.get(0) instanceof FieldInsnNode field && field.getOpcode() == GETSTATIC) {
+                read = new ControlAccessor(field, false);
+            } else if (code.get(0) instanceof MethodInsnNode call) {
+                read = ControlAccessor.find(context, call);
+            }
+            if (read == null) {
+                continue;
+            }
+            FieldInsnNode readField = read.field();
+            if (!readField.owner.equals(owner.name) || !readField.desc.equals("Z")
+                    || context.isFieldExcluded(owner.name, readField.name, "Z")
+                    || owner.fields.stream().noneMatch(field -> field.name.equals(readField.name)
+                        && field.desc.equals("Z") && field.value == null && (field.access & ACC_VOLATILE) == 0)) {
+                continue;
+            }
+            if (skip.getOpcode() == IFEQ && !read.inverted() || skip.getOpcode() == IFNE && read.inverted()) {
+                continue;
+            }
+            FieldInsnNode written = setterTarget(context, owner, code.get(3));
+            if (written == null || !fieldKey(written).equals(read.fieldKey()) || !entersFromOnlyEntry(clinit, code)) {
+                continue;
+            }
+            AsmHelper.removeInclusive(clinit.instructions, code.get(0), skip);
+            changes++;
+        }
+        return changes;
+    }
+
+    private static FieldInsnNode setterTarget(TransformContext context, ClassNode owner, AbstractInsnNode write) {
+        if (write instanceof FieldInsnNode field && field.getOpcode() == PUTSTATIC) {
+            return field;
+        }
+        if (write instanceof MethodInsnNode call && call.getOpcode() == INVOKESTATIC
+                && call.owner.equals(owner.name) && call.desc.equals("(Z)V")) {
+            MethodNode setter = context.findMethod(call.owner, call.name, call.desc).orElse(null);
+            if (setter != null && !context.isMethodExcluded(owner, setter)) {
+                List<AbstractInsnNode> code = AsmHelper.realInstructions(setter);
+                if (code.size() == 3 && code.get(1) instanceof FieldInsnNode field && field.getOpcode() == PUTSTATIC
+                        && isSetter(new Site(owner.name, setter, field))) {
+                    return field;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean entersFromOnlyEntry(MethodNode method, List<AbstractInsnNode> code) {
+        Set<AbstractInsnNode> prefix = Set.of(code.get(0), code.get(1), code.get(2), code.get(3));
+        for (AbstractInsnNode insn : method.instructions) {
+            if (insn instanceof JumpInsnNode jump && prefix.contains(AsmHelper.nextReal(jump.label))
+                    || insn instanceof TableSwitchInsnNode table && (prefix.contains(AsmHelper.nextReal(table.dflt))
+                        || table.labels.stream().anyMatch(label -> prefix.contains(AsmHelper.nextReal(label))))
+                    || insn instanceof LookupSwitchInsnNode lookup && (prefix.contains(AsmHelper.nextReal(lookup.dflt))
+                        || lookup.labels.stream().anyMatch(label -> prefix.contains(AsmHelper.nextReal(label))))) {
+                return false;
             }
         }
         return true;
     }
 
-    private static boolean isGuardedWrite(TransformContext context,
-                                          String owner,
-                                          MethodNode method,
-                                          FieldInsnNode write,
-                                          Set<String> candidates) {
-        AbstractInsnNode[] insns = method.instructions.toArray();
-        Map<AbstractInsnNode, Integer> indexes = new HashMap<>();
-        for (int i = 0; i < insns.length; i++) {
-            indexes.put(insns[i], i);
-        }
-        Integer writeIndex = indexes.get(write);
-        if (writeIndex == null) {
-            return false;
-        }
-
-        Frame<SourceValue>[] frames;
-        try {
-            frames = new Analyzer<>(new SourceInterpreter()).analyze(owner, method);
-        } catch (AnalyzerException | RuntimeException ignored) {
-            return false;
-        }
-        Set<LabelNode> entryTargets = branchTargets(method);
-
-        for (int i = writeIndex - 1; i >= 0 && i >= writeIndex - 80; i--) {
-            if (!(insns[i] instanceof JumpInsnNode jump)
-                    || jump.getOpcode() != IFEQ
-                    || indexes.getOrDefault(jump.label, -1) <= writeIndex) {
-                continue;
-            }
-            boolean externalEntry = hasExternalEntry(insns, i + 1, writeIndex, entryTargets);
-            Frame<SourceValue> frame = frames[i];
-            if (frame == null || frame.getStackSize() < 1) {
-                continue;
-            }
-            SourceValue source = frame.getStack(frame.getStackSize() - 1);
-            String guard = candidateSource(source, frames, indexes, new HashSet<>());
-            if (context.options().debug) {
-                context.log().debug("Control write guard " + owner + "." + method.name + method.desc
-                        + " jump=" + i + " write=" + writeIndex + " guard=" + guard
-                        + " externalEntry=" + externalEntry + " sources=" + source.insns.size());
-            }
-            if (!externalEntry && guard != null && candidates.contains(guard)) {
-                return true;
-            }
-        }
-        return false;
+    private static boolean eligible(TransformContext context, ReferenceCounter.Usage usage,
+                                    ClassNode owner, FieldNode field, List<Site> writes) {
+        return ((field.access & ACC_PRIVATE) != 0
+                || context.options().closedWorld && (writes.isEmpty() || writes.size() == 1 && isSetter(writes.get(0))))
+                && eligibleField(context, usage, owner, field, writes);
     }
 
-    private static String candidateSource(SourceValue source,
-                                          Frame<SourceValue>[] frames,
-                                          Map<AbstractInsnNode, Integer> indexes,
-                                          Set<AbstractInsnNode> visited) {
-        String result = null;
-        for (AbstractInsnNode producer : source.insns) {
-            if (!visited.add(producer)) {
+    private static boolean eligibleField(TransformContext context, ReferenceCounter.Usage usage,
+                                         ClassNode owner, FieldNode field, List<Site> writes) {
+        Type type = Type.getType(field.desc);
+        return (field.access & ACC_STATIC) != 0 && (field.access & (ACC_FINAL | ACC_VOLATILE)) == 0
+                && field.value == null && !context.isFieldExcluded(owner, field)
+                && (type.getSort() >= Type.BOOLEAN && type.getSort() <= Type.INT
+                    || type.getSort() == Type.OBJECT || type.getSort() == Type.ARRAY)
+                && writes.size() <= 32
+                && usage.fieldReads(owner.name, field.name, field.desc) >= 2
+                && usage.fieldWrites(owner.name, field.name, field.desc) == writes.size();
+    }
+
+    private static List<Site> actualWrites(TransformContext context, ReferenceCounter.Usage usage,
+                                           List<Site> writes, Map<String, List<Site>> calls) {
+        List<Site> result = new ArrayList<>();
+        for (Site write : writes) {
+            if (!isSetter(write)) {
+                result.add(write);
                 continue;
             }
-            if (!(producer instanceof FieldInsnNode field) || field.getOpcode() != GETSTATIC) {
-                if (producer instanceof VarInsnNode load && load.getOpcode() == ILOAD) {
-                    Integer index = indexes.get(load);
-                    Frame<SourceValue> frame = index == null ? null : frames[index];
-                    if (frame != null && load.var < frame.getLocals()) {
-                        String localSource = candidateSource(
-                                frame.getLocal(load.var), frames, indexes, visited);
-                        if (localSource == null) {
-                            localSource = lexicalStoreSource(load, frames, indexes, visited);
-                        }
-                        if (localSource != null) {
-                            if (result != null && !result.equals(localSource)) {
-                                return null;
-                            }
-                            result = localSource;
-                        }
-                    }
-                }
-                continue;
-            }
-            String key = fieldKey(field.owner, field.name, field.desc);
-            if (result != null && !result.equals(key)) {
+            if (!context.options().closedWorld && (write.method.access & ACC_PRIVATE) == 0) {
                 return null;
             }
-            result = key;
+            String key = ReferenceCounter.methodKey(write.owner, write.method.name, write.method.desc);
+            List<Site> callsites = calls.getOrDefault(key, List.of());
+            if (usage.methodCalls(write.owner, write.method.name, write.method.desc) != callsites.size()) {
+                return null;
+            }
+            result.addAll(callsites);
         }
         return result;
     }
 
-    private static String lexicalStoreSource(VarInsnNode load,
-                                             Frame<SourceValue>[] frames,
-                                             Map<AbstractInsnNode, Integer> indexes,
-                                             Set<AbstractInsnNode> visited) {
-        int inspected = 0;
-        for (AbstractInsnNode cursor = load.getPrevious();
-             cursor != null && inspected < 80;
-             cursor = cursor.getPrevious()) {
-            if (cursor.getOpcode() >= 0) {
-                inspected++;
-            }
-            if (cursor instanceof JumpInsnNode
-                    || cursor instanceof TableSwitchInsnNode
-                    || cursor instanceof LookupSwitchInsnNode
-                    || cursor instanceof LabelNode) {
-                return null;
-            }
-            if (!(cursor instanceof VarInsnNode variable) || variable.var != load.var) {
-                continue;
-            }
-            if (variable.getOpcode() != ISTORE) {
-                return null;
-            }
-            Integer index = indexes.get(variable);
-            Frame<SourceValue> frame = index == null ? null : frames[index];
-            if (frame == null || frame.getStackSize() < 1) {
-                return null;
-            }
-            return candidateSource(frame.getStack(frame.getStackSize() - 1),
-                    frames, indexes, visited);
+    private static boolean isSetter(Site write) {
+        MethodNode method = write.method;
+        if ((method.access & ACC_STATIC) == 0
+                || (method.access & (ACC_SYNCHRONIZED | ACC_NATIVE)) != 0
+                || method.tryCatchBlocks != null && !method.tryCatchBlocks.isEmpty()) {
+            return false;
         }
-        return null;
+        List<AbstractInsnNode> insns = AsmHelper.realInstructions(method);
+        return insns.size() == 3 && insns.get(1) == write.instruction
+                && insns.get(0) instanceof VarInsnNode load && load.var == 0
+                && (load.getOpcode() == ILOAD || load.getOpcode() == ALOAD)
+                && insns.get(2).getOpcode() == RETURN;
     }
 
-    private static boolean hasExternalEntry(AbstractInsnNode[] insns,
-                                            int start,
-                                            int end,
-                                            Set<LabelNode> targets) {
-        for (int i = start; i <= end; i++) {
-            if (insns[i] instanceof LabelNode label && targets.contains(label)) {
-                return true;
+    private static Object initialValue(TransformContext context, String owner, FieldNode field,
+                                       String key, List<Site> origins) {
+        if (field.desc.startsWith("L") || field.desc.startsWith("[")) {
+            return ValueResolver.ReferenceConstant.NULL;
+        }
+        for (Site site : origins) {
+            if (site.owner.equals(owner) && site.method.name.equals("<clinit>") && inInitializationPrefix(site, key)) {
+                Number value = ValueResolver.numericStackValue(
+                        ValueResolver.analyzeNumericStack(context, owner, site.method).get(site.instruction), 0);
+                if (value instanceof Integer) {
+                    return value;
+                }
             }
         }
-        return false;
+        return 0;
     }
 
-    private static Set<LabelNode> branchTargets(MethodNode method) {
-        Set<LabelNode> targets = new HashSet<>();
-        for (AbstractInsnNode insn : method.instructions.toArray()) {
-            if (insn instanceof JumpInsnNode jump) {
-                targets.add(jump.label);
-            } else if (insn instanceof TableSwitchInsnNode table) {
-                targets.add(table.dflt);
-                targets.addAll(table.labels);
-            } else if (insn instanceof LookupSwitchInsnNode lookup) {
-                targets.add(lookup.dflt);
-                targets.addAll(lookup.labels);
+    private static boolean inInitializationPrefix(Site site, String fieldKey) {
+        for (AbstractInsnNode insn = site.method.instructions.getFirst(); insn != site.instruction; insn = insn.getNext()) {
+            int opcode = insn.getOpcode();
+            if (insn instanceof JumpInsnNode || insn instanceof TableSwitchInsnNode
+                    || insn instanceof LookupSwitchInsnNode || insn instanceof InvokeDynamicInsnNode
+                    || opcode >= IRETURN && opcode <= RETURN || opcode == ATHROW
+                    || opcode == GETFIELD || opcode == PUTFIELD || opcode == MONITORENTER || opcode == MONITOREXIT) {
+                return false;
+            }
+            if (insn instanceof FieldInsnNode field
+                    && (!field.owner.equals(site.owner) || fieldKey(field).equals(fieldKey))) {
+                return false;
+            }
+            if (insn instanceof MethodInsnNode call
+                    && !(opcode == INVOKESPECIAL && call.name.equals("<init>") && SAFE_PREFIX_TYPES.contains(call.owner)
+                        && (call.desc.equals("()V") || call.desc.equals("(I)V")))) {
+                return false;
+            }
+            if (insn instanceof TypeInsnNode type && opcode == NEW && !SAFE_PREFIX_TYPES.contains(type.desc)) {
+                return false;
             }
         }
-        if (method.tryCatchBlocks != null) {
-            for (TryCatchBlockNode block : method.tryCatchBlocks) {
-                targets.add(block.handler);
-            }
-        }
-        return targets;
+        int anchor = site.method.instructions.indexOf(site.instruction);
+        return site.method.tryCatchBlocks == null || site.method.tryCatchBlocks.stream()
+                .noneMatch(block -> site.method.instructions.indexOf(block.start) < anchor);
     }
 
-    private static String fieldKey(String owner, String name, String desc) {
-        return owner + "." + name + ":" + desc;
+    private static boolean matches(Object expected, Frame<BasicValue> frame) {
+        return expected == ValueResolver.ReferenceConstant.NULL
+                ? ValueResolver.isNullStackValue(frame, 0)
+                : expected.equals(ValueResolver.numericStackValue(frame, 0));
     }
 
-    private record Candidate(String owner, String name, String desc) {
+    private static String fieldKey(FieldInsnNode field) {
+        return ReferenceCounter.fieldKey(field.owner, field.name, field.desc);
     }
+
+    private record Site(String owner, MethodNode method, AbstractInsnNode instruction) {
+    }
+
 }

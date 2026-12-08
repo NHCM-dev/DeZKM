@@ -22,6 +22,7 @@ public final class ConstantInterpreter implements Opcodes {
 
     private final TransformContext context;
     private final int maxSteps;
+    private final MpcInterpreter mpc;
 
     public ConstantInterpreter(TransformContext context) {
         this(context, 200_000);
@@ -30,6 +31,13 @@ public final class ConstantInterpreter implements Opcodes {
     public ConstantInterpreter(TransformContext context, int maxSteps) {
         this.context = context;
         this.maxSteps = maxSteps;
+        this.mpc = null;
+    }
+
+    ConstantInterpreter(TransformContext context, MpcInterpreter mpc) {
+        this.context = context;
+        this.maxSteps = Integer.MAX_VALUE;
+        this.mpc = mpc;
     }
 
     public Result executeStaticInitializer(ClassNode owner) {
@@ -55,23 +63,31 @@ public final class ConstantInterpreter implements Opcodes {
     }
 
     private Result execute(ClassNode owner, MethodNode method, Object[] args, boolean allowStaticWrites) {
+        return execute(owner, method, null, args, allowStaticWrites);
+    }
+
+    Result execute(ClassNode owner, MethodNode method, Object receiver, Object[] args, boolean allowStaticWrites) {
         State state = new State(owner, method, allowStaticWrites);
         int local = ((method.access & ACC_STATIC) == 0) ? 1 : 0;
+        if (local == 1 && mpc != null) {
+            state.locals[0] = receiver;
+        }
         for (Object arg : args) {
             state.locals[local] = normalize(arg);
             local += slotSize(arg);
         }
 
-        AbstractInsnNode[] insns = method.instructions.toArray();
-        Map<AbstractInsnNode, Integer> indexes = new IdentityHashMap<>();
-        for (int i = 0; i < insns.length; i++) {
-            indexes.put(insns[i], i);
-        }
+        Code code = mpc == null ? new Code(method) : mpc.code(method);
+        AbstractInsnNode[] insns = code.instructions;
+        Map<AbstractInsnNode, Integer> indexes = code.indexes;
 
         int pc = 0;
         int steps = 0;
         try {
             while (pc >= 0 && pc < insns.length && steps++ < maxSteps) {
+                if (mpc != null) {
+                    mpc.step();
+                }
                 AbstractInsnNode insn = insns[pc];
                 int next = pc + 1;
                 int opcode = insn.getOpcode();
@@ -94,7 +110,10 @@ public final class ConstantInterpreter implements Opcodes {
                     case DCONST_0 -> state.push(0.0d);
                     case DCONST_1 -> state.push(1.0d);
                     case BIPUSH, SIPUSH -> state.push(((IntInsnNode) insn).operand);
-                    case LDC -> state.push(((LdcInsnNode) insn).cst);
+                    case LDC -> {
+                        Object constant = ((LdcInsnNode) insn).cst;
+                        state.push(mpc == null ? constant : mpc.literal(constant));
+                    }
                     case ILOAD, FLOAD, ALOAD, LLOAD, DLOAD -> state.push(state.locals[((VarInsnNode) insn).var]);
                     case ISTORE, FSTORE, ASTORE, LSTORE, DSTORE -> state.locals[((VarInsnNode) insn).var] = state.pop();
                     case IINC -> {
@@ -125,6 +144,10 @@ public final class ConstantInterpreter implements Opcodes {
                     }
                     case INEG -> state.push(-state.popInt());
                     case LNEG -> state.push(-state.popLong());
+                    case LCMP -> {
+                        long right = state.popLong();
+                        state.push(Long.compare(state.popLong(), right));
+                    }
                     case I2L -> state.push((long) state.popInt());
                     case I2B -> state.push((int) (byte) state.popInt());
                     case I2C -> state.push((int) (char) state.popInt());
@@ -134,8 +157,13 @@ public final class ConstantInterpreter implements Opcodes {
                     case F2I -> state.push((int) state.popFloat());
                     case D2F -> state.push((float) state.popDouble());
                     case D2I -> state.push((int) state.popDouble());
-                    case NEWARRAY -> state.push(newPrimitiveArray(((IntInsnNode) insn).operand, state.popInt()));
-                    case ANEWARRAY -> state.push(new Object[state.popInt()]);
+                    case NEWARRAY -> state.push(newPrimitiveArray(((IntInsnNode) insn).operand, arraySize(state)));
+                    case ANEWARRAY -> {
+                        if (mpc != null) {
+                            stop();
+                        }
+                        state.push(new Object[arraySize(state)]);
+                    }
                     case ARRAYLENGTH -> state.push(arrayLength(state.pop()));
                     case AALOAD -> {
                         int index = state.popInt();
@@ -152,9 +180,16 @@ public final class ConstantInterpreter implements Opcodes {
                         int index = state.popInt();
                         Object array = state.pop();
                         arraySet(array, index, value, opcode);
+                        if (mpc != null) {
+                            mpc.arrayWritten(array);
+                        }
                     }
                     case GETSTATIC -> {
                         FieldInsnNode field = (FieldInsnNode) insn;
+                        if (mpc != null) {
+                            state.push(mpc.readField(field, null));
+                            break;
+                        }
                         Optional<Object> known = context.knownValues().getStatic(field.owner, field.name, field.desc);
                         if (known.isPresent()) {
                             state.push(known.get());
@@ -169,17 +204,43 @@ public final class ConstantInterpreter implements Opcodes {
                     case PUTSTATIC -> {
                         FieldInsnNode field = (FieldInsnNode) insn;
                         Object value = state.pop();
-                        if (state.allowStaticWrites && isKnown(value)) {
+                        if (mpc != null) {
+                            mpc.writeField(field, null, value);
+                        } else if (state.allowStaticWrites && isKnown(value)) {
                             context.knownValues().putStatic(field.owner, field.name, field.desc, cloneArrayIfNeeded(value));
                             state.changedFields.put(field.owner + "." + field.name + ":" + field.desc, value);
                         }
                     }
-                    case NEW -> state.push(new NewObject(((TypeInsnNode) insn).desc));
+                    case GETFIELD, PUTFIELD -> {
+                        if (mpc == null) {
+                            stop();
+                        }
+                        FieldInsnNode field = (FieldInsnNode) insn;
+                        if (opcode == GETFIELD) {
+                            state.push(mpc.readField(field, state.pop()));
+                        } else {
+                            Object value = state.pop();
+                            mpc.writeField(field, state.pop(), value);
+                        }
+                    }
+                    case NEW -> {
+                        String type = ((TypeInsnNode) insn).desc;
+                        state.push(mpc == null ? new NewObject(type) : mpc.allocate(type));
+                    }
                     case CHECKCAST -> {
+                        if (mpc != null) {
+                            Object value = state.pop();
+                            if (value != null && !mpc.isInstance(((TypeInsnNode) insn).desc, value)) {
+                                stop();
+                            }
+                            state.push(value);
+                        }
                     }
                     case INSTANCEOF -> {
                         Object value = state.pop();
-                        state.push(value != null && value != UNKNOWN ? 1 : 0);
+                        state.push(mpc == null
+                                ? (value != null && value != UNKNOWN ? 1 : 0)
+                                : (mpc.isInstance(((TypeInsnNode) insn).desc, value) ? 1 : 0));
                     }
                     case INVOKEVIRTUAL, INVOKEINTERFACE, INVOKESPECIAL, INVOKESTATIC -> invoke(state, owner, (MethodInsnNode) insn);
                     case GOTO -> next = indexes.get(((JumpInsnNode) insn).label);
@@ -237,11 +298,31 @@ public final class ConstantInterpreter implements Opcodes {
             }
         } catch (Stopped ignored) {
             return new Result(false, null, false, state.changedFields);
-        } catch (Throwable ignored) {
+        } catch (RuntimeException ignored) {
             return new Result(false, null, false, state.changedFields);
         }
 
         return new Result(false, null, false, state.changedFields);
+    }
+
+    private int arraySize(State state) {
+        int size = state.popInt();
+        if (mpc != null) {
+            mpc.reserve(size);
+        }
+        return size;
+    }
+
+    static final class Code {
+        final AbstractInsnNode[] instructions;
+        final Map<AbstractInsnNode, Integer> indexes = new IdentityHashMap<>();
+
+        Code(MethodNode method) {
+            instructions = method.instructions.toArray();
+            for (int i = 0; i < instructions.length; i++) {
+                indexes.put(instructions[i], i);
+            }
+        }
     }
 
     private void invoke(State state, ClassNode owner, MethodInsnNode method) {
@@ -257,7 +338,9 @@ public final class ConstantInterpreter implements Opcodes {
 
         Object result;
         try {
-            result = invokeKnown(state, owner, method, receiver, values);
+            result = mpc == null
+                    ? invokeKnown(state, owner, method, receiver, values)
+                    : mpc.invoke(method.getOpcode(), method.owner, method.name, method.desc, receiver, values);
         } catch (Exception e) {
             stop();
             return;

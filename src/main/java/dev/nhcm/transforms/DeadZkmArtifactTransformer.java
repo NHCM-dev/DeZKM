@@ -186,11 +186,13 @@ public final class DeadZkmArtifactTransformer implements Transformer, Opcodes {
                 if (context.isMethodExcluded(jarClass.node(), method)) {
                     continue;
                 }
-                if (!isPrivateStatic(method) || method.name.equals("<clinit>") || method.name.equals("<init>")) {
+                boolean generated = context.isGeneratedHelper(jarClass.node().name, method);
+                if (!(isPrivateStatic(method) || context.options().closedWorld && generated)
+                        || method.name.equals("<clinit>") || method.name.equals("<init>")) {
                     continue;
                 }
                 if (usage.methodCalls(jarClass.node().name, method.name, method.desc) != 0
-                        || !(context.isZkmArtifactMethod(jarClass.node().name, method.name, method.desc)
+                        || !(generated || context.isZkmArtifactMethod(jarClass.node().name, method.name, method.desc)
                         || isZkmArtifactMethod(method))) {
                     continue;
                 }

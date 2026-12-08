@@ -1,5 +1,6 @@
 package dev.nhcm.util;
 
+import dev.nhcm.analysis.ControlAccessor;
 import dev.nhcm.core.TransformContext;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
@@ -17,12 +18,15 @@ import org.objectweb.asm.tree.TableSwitchInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 import org.objectweb.asm.tree.analysis.Analyzer;
 import org.objectweb.asm.tree.analysis.AnalyzerException;
+import org.objectweb.asm.tree.analysis.BasicInterpreter;
+import org.objectweb.asm.tree.analysis.BasicValue;
 import org.objectweb.asm.tree.analysis.Frame;
 import org.objectweb.asm.tree.analysis.SourceInterpreter;
 import org.objectweb.asm.tree.analysis.SourceValue;
 
 import java.util.IdentityHashMap;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 
 public final class ValueResolver implements Opcodes {
@@ -58,6 +62,254 @@ public final class ValueResolver implements Opcodes {
             cursor = AsmHelper.previousReal(producer.firstInsn());
         }
         return new Arguments(first, values);
+    }
+
+    public static Map<AbstractInsnNode, Frame<BasicValue>> analyzeNumericStack(
+            TransformContext context, String owner, MethodNode method) {
+        return analyzeNumericStack(context, owner, method, Map.of());
+    }
+
+    public static Map<AbstractInsnNode, Frame<BasicValue>> analyzeNumericStack(
+            TransformContext context, String owner, MethodNode method, Map<Integer, Number> parameters) {
+        return analyzeStack(context, owner, method, parameters, Map.of());
+    }
+
+    public static Map<AbstractInsnNode, Frame<BasicValue>> analyzeStack(
+            TransformContext context, String owner, MethodNode method, Map<Integer, Number> parameters,
+            Map<String, Object> controlFields) {
+        try {
+            Frame<BasicValue>[] frames = new Analyzer<>(
+                    new NumericInterpreter(context, parameters, controlFields)).analyze(owner, method);
+            Map<AbstractInsnNode, Frame<BasicValue>> byInstruction = new IdentityHashMap<>();
+            int index = 0;
+            for (AbstractInsnNode insn : method.instructions) {
+                byInstruction.put(insn, frames[index++]);
+            }
+            return byInstruction;
+        } catch (AnalyzerException | RuntimeException ignored) {
+            return Map.of();
+        }
+    }
+
+    public static Number numericStackValue(Frame<BasicValue> frame, int fromTop) {
+        int index = frame == null ? -1 : frame.getStackSize() - 1 - fromTop;
+        if (index >= 0 && frame.getStack(index) instanceof NumericValue value) {
+            return value.constant;
+        }
+        return null;
+    }
+
+    public static Map<AbstractInsnNode, Frame<BasicValue>> analyzeNumericStackOnProvenPaths(
+            TransformContext context, String owner, MethodNode method, Map<Integer, Number> parameters) {
+        return analyzeStackOnProvenPaths(context, owner, method, parameters, Map.of());
+    }
+
+    public static Map<AbstractInsnNode, Frame<BasicValue>> analyzeStackOnProvenPaths(
+            TransformContext context, String owner, MethodNode method, Map<Integer, Number> parameters,
+            Map<String, Object> controlFields) {
+        MethodNode copy = new MethodNode(ASM9, method.access, method.name, method.desc,
+                method.signature, method.exceptions == null ? null : method.exceptions.toArray(String[]::new));
+        method.accept(copy);
+        AbstractInsnNode[] original = method.instructions.toArray();
+        AbstractInsnNode[] copies = copy.instructions.toArray();
+        Map<AbstractInsnNode, Frame<BasicValue>> frames = analyzeStack(context, owner, copy, parameters, controlFields);
+        for (int round = 0; round < 8; round++) {
+            boolean changed = false;
+            for (int i = 0; i < copies.length; i++) {
+                if (!(copies[i] instanceof JumpInsnNode branch)) {
+                    continue;
+                }
+                Boolean taken = branchTaken(branch.getOpcode(), frames.get(branch));
+                if (taken == null) {
+                    continue;
+                }
+                InsnNode discard = new InsnNode(branchOperands(branch.getOpcode()) == 2 ? POP2 : POP);
+                copy.instructions.set(branch, discard);
+                if (taken) {
+                    copy.instructions.insert(discard, new JumpInsnNode(GOTO, branch.label));
+                }
+                copies[i] = discard;
+                changed = true;
+            }
+            if (!changed) {
+                break;
+            }
+            frames = analyzeStack(context, owner, copy, parameters, controlFields);
+        }
+        Map<AbstractInsnNode, Frame<BasicValue>> result = new IdentityHashMap<>();
+        for (int i = 0; i < original.length; i++) {
+            result.put(original[i], frames.get(copies[i]));
+        }
+        return result;
+    }
+
+    public enum ReferenceConstant { NULL }
+
+    public static boolean isNullStackValue(Frame<BasicValue> frame, int fromTop) {
+        int index = frame == null ? -1 : frame.getStackSize() - 1 - fromTop;
+        return index >= 0 && BasicInterpreter.NULL_TYPE.equals(frame.getStack(index).getType());
+    }
+
+    public static int branchOperands(int opcode) {
+        return opcode >= IF_ICMPEQ && opcode <= IF_ACMPNE ? 2 : 1;
+    }
+
+    public static Boolean branchTaken(int opcode, Frame<BasicValue> frame) {
+        if (opcode == IFNULL || opcode == IFNONNULL) {
+            return isNullStackValue(frame, 0) ? opcode == IFNULL : null;
+        }
+        if (opcode >= IFEQ && opcode <= IFLE && numericStackValue(frame, 0) instanceof Integer value) {
+            return compareInt(opcode - IFEQ, value, 0);
+        }
+        if (opcode >= IF_ICMPEQ && opcode <= IF_ICMPLE
+                && numericStackValue(frame, 1) instanceof Integer left
+                && numericStackValue(frame, 0) instanceof Integer right) {
+            return compareInt(opcode - IF_ICMPEQ, left, right);
+        }
+        return null;
+    }
+
+    private static boolean compareInt(int comparison, int left, int right) {
+        return switch (comparison) {
+            case 0 -> left == right;
+            case 1 -> left != right;
+            case 2 -> left < right;
+            case 3 -> left >= right;
+            case 4 -> left > right;
+            default -> left <= right;
+        };
+    }
+
+    private static final class NumericInterpreter extends BasicInterpreter {
+        private final TransformContext context;
+        private final Map<Integer, Number> parameters;
+        private final Map<String, Object> controlFields;
+
+        NumericInterpreter(TransformContext context, Map<Integer, Number> parameters,
+                           Map<String, Object> controlFields) {
+            super(ASM9);
+            this.context = context;
+            this.parameters = parameters;
+            this.controlFields = controlFields;
+        }
+
+        @Override
+        public BasicValue newValue(Type type) {
+            return withConstant(super.newValue(type), null);
+        }
+
+        @Override
+        public BasicValue newParameterValue(boolean instance, int local, Type type) {
+            return withConstant(super.newParameterValue(instance, local, type), parameters.get(local));
+        }
+
+        @Override
+        public BasicValue newOperation(AbstractInsnNode insn) throws AnalyzerException {
+            BasicValue value = super.newOperation(insn);
+            if (insn.getOpcode() == ACONST_NULL) {
+                return new NumericValue(NULL_TYPE, null);
+            }
+            Object constant = AsmHelper.constantValue(insn).orElse(null);
+            if (insn instanceof FieldInsnNode field && field.getOpcode() == GETSTATIC
+                    && !context.isFieldExcluded(field.owner, field.name, field.desc)) {
+                Object control = controlFields.get(dev.nhcm.analysis.ReferenceCounter.fieldKey(
+                        field.owner, field.name, field.desc));
+                if (control == ReferenceConstant.NULL) {
+                    return new NumericValue(NULL_TYPE, null);
+                }
+                constant = control != null ? control
+                        : context.knownValues().getStatic(field.owner, field.name, field.desc).orElse(null);
+            }
+            return withConstant(value, constant);
+        }
+
+        @Override
+        public BasicValue unaryOperation(AbstractInsnNode insn, BasicValue input) throws AnalyzerException {
+            BasicValue value = super.unaryOperation(insn, input);
+            if (!(input instanceof NumericValue numeric) || numeric.constant == null) {
+                return withConstant(value, null);
+            }
+            int opcode = insn.getOpcode();
+            Object result = switch (opcode) {
+                case IINC -> numeric.constant.intValue() + ((IincInsnNode) insn).incr;
+                case INEG, LNEG, FNEG, DNEG -> negate(opcode, numeric.constant);
+                default -> isPrimitiveConversion(opcode) ? convert(opcode, numeric.constant) : null;
+            };
+            return withConstant(value, result);
+        }
+
+        @Override
+        public BasicValue binaryOperation(AbstractInsnNode insn, BasicValue left, BasicValue right)
+                throws AnalyzerException {
+            BasicValue value = super.binaryOperation(insn, left, right);
+            if (value == null || value.getType() == null
+                    || !(left instanceof NumericValue a) || a.constant == null
+                    || !(right instanceof NumericValue b) || b.constant == null) {
+                return withConstant(value, null);
+            }
+            int opcode = insn.getOpcode();
+            Object result = opcode == LCMP ? Long.compare(a.constant.longValue(), b.constant.longValue())
+                    : foldBinary(opcode, a.constant, b.constant);
+            return withConstant(value, result);
+        }
+
+        @Override
+        public BasicValue naryOperation(AbstractInsnNode insn, java.util.List<? extends BasicValue> inputs)
+                throws AnalyzerException {
+            BasicValue value = super.naryOperation(insn, inputs);
+            if (!controlFields.isEmpty() && insn instanceof MethodInsnNode call
+                    && call.getOpcode() == INVOKESTATIC && call.desc.startsWith("()")) {
+                ControlAccessor accessor = ControlAccessor.find(context, call);
+                if (accessor != null) {
+                    Object assumed = accessor.apply(controlFields.get(accessor.fieldKey()));
+                    if (assumed == ReferenceConstant.NULL) {
+                        return new NumericValue(NULL_TYPE, null);
+                    }
+                    return withConstant(value, assumed);
+                }
+            }
+            return withConstant(value, null);
+        }
+
+        @Override
+        public BasicValue merge(BasicValue left, BasicValue right) {
+            if (left.equals(right)) {
+                return left;
+            }
+            Type merged = Objects.equals(left.getType(), right.getType()) ? left.getType()
+                    : left.isReference() && right.isReference() ? BasicValue.REFERENCE_VALUE.getType() : null;
+            return new NumericValue(merged, null);
+        }
+
+        private static BasicValue withConstant(BasicValue value, Object constant) {
+            if (value == null) {
+                return null;
+            }
+            Type type = value.getType();
+            Number numeric = type != null && type.getSort() >= Type.INT && type.getSort() <= Type.DOUBLE
+                    && constant instanceof Number number ? number : null;
+            return new NumericValue(type, numeric);
+        }
+    }
+
+    private static final class NumericValue extends BasicValue {
+        private final Number constant;
+
+        NumericValue(Type type, Number constant) {
+            super(type);
+            this.constant = constant;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof NumericValue numeric
+                    && Objects.equals(getType(), numeric.getType()) && Objects.equals(constant, numeric.constant);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(getType(), constant);
+        }
     }
 
     public static Producer readProducer(TransformContext context,

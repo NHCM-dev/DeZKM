@@ -60,8 +60,8 @@ public final class ZkmExceptionTrapCleanupTransformer implements Transformer, Op
             ClassNode owner = jarClass.node();
             for (MethodNode method : owner.methods) {
                 if (context.isMethodExcluded(owner, method)
-                        || method.name.equals("<clinit>")
-                        || method.instructions.size() == 0) {
+                        || method.instructions.size() == 0
+                        || hasLegacySubroutine(method)) {
                     continue;
                 }
                 MethodNode backup = copyMethod(method);
@@ -104,6 +104,15 @@ public final class ZkmExceptionTrapCleanupTransformer implements Transformer, Op
                 method.exceptions == null ? null : method.exceptions.toArray(String[]::new));
         method.accept(copy);
         return copy;
+    }
+
+    private static boolean hasLegacySubroutine(MethodNode method) {
+        for (AbstractInsnNode instruction : method.instructions) {
+            if (instruction.getOpcode() == JSR || instruction.getOpcode() == RET) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static int removeZkmTrapBlocks(TransformContext context,
@@ -447,8 +456,14 @@ public final class ZkmExceptionTrapCleanupTransformer implements Transformer, Op
             return false;
         }
         return context.findMethod(call.owner, call.name, call.desc)
-                .filter(method -> (method.access & ACC_STATIC) != 0 && (method.access & ACC_PRIVATE) != 0)
+                .filter(method -> (method.access & ACC_STATIC) != 0
+                        && (method.access & (ACC_SYNCHRONIZED | ACC_NATIVE | ACC_ABSTRACT)) == 0
+                        && !context.isMethodExcluded(call.owner, call.name, call.desc))
                 .filter(ZkmExceptionTrapCleanupTransformer::isSimpleIdentityReturn)
+                .map(method -> {
+                    context.markGeneratedHelper(call.owner, method);
+                    return method;
+                })
                 .isPresent();
     }
 
@@ -498,14 +513,45 @@ public final class ZkmExceptionTrapCleanupTransformer implements Transformer, Op
         Set<AbstractInsnNode> reachable = new HashSet<>();
         ArrayDeque<AbstractInsnNode> queue = new ArrayDeque<>();
         add(queue, reachable, instructions.getFirst());
-        if (method.tryCatchBlocks != null) {
-            for (TryCatchBlockNode block : method.tryCatchBlocks) {
-                add(queue, reachable, block.start);
-                add(queue, reachable, block.end);
-                add(queue, reachable, block.handler);
+        List<TryCatchBlockNode> unentered = new ArrayList<>(method.tryCatchBlocks);
+        Set<TryCatchBlockNode> active = new HashSet<>();
+        while (!queue.isEmpty()) {
+            followNormalEdges(queue, reachable);
+            var iterator = unentered.iterator();
+            while (iterator.hasNext()) {
+                TryCatchBlockNode block = iterator.next();
+                int start = indexes.getOrDefault(block.start, -1);
+                int end = indexes.getOrDefault(block.end, -1);
+                for (int i = start; i >= 0 && i < end; i++) {
+                    if (insns[i].getOpcode() >= 0 && reachable.contains(insns[i])) {
+                        active.add(block);
+                        iterator.remove();
+                        add(queue, reachable, block.handler);
+                        break;
+                    }
+                }
             }
         }
+        for (TryCatchBlockNode block : active) {
+            reachable.add(block.start);
+            reachable.add(block.end);
+        }
+        method.tryCatchBlocks.removeAll(unentered);
 
+        int removed = unentered.size();
+        for (AbstractInsnNode insn : insns) {
+            if (!reachable.contains(insn)) {
+                instructions.remove(insn);
+                removed++;
+            }
+        }
+        if (removed != 0) {
+            scrubDeadMetadata(method, indexes, reachable);
+        }
+        return removed;
+    }
+
+    private static void followNormalEdges(ArrayDeque<AbstractInsnNode> queue, Set<AbstractInsnNode> reachable) {
         while (!queue.isEmpty()) {
             AbstractInsnNode insn = queue.removeFirst();
             int opcode = insn.getOpcode();
@@ -540,15 +586,6 @@ public final class ZkmExceptionTrapCleanupTransformer implements Transformer, Op
             add(queue, reachable, insn.getNext());
         }
 
-        int removed = 0;
-        for (AbstractInsnNode insn : insns) {
-            if (!reachable.contains(insn)) {
-                instructions.remove(insn);
-                removed++;
-            }
-        }
-        scrubDeadMetadata(method, indexes, reachable);
-        return removed;
     }
 
     private static void add(ArrayDeque<AbstractInsnNode> queue,

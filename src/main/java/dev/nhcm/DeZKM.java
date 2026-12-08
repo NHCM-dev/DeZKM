@@ -16,12 +16,14 @@ import dev.nhcm.transforms.StaticInitializerRebuildTransformer;
 import dev.nhcm.transforms.ZkmAccessorCleanupTransformer;
 import dev.nhcm.transforms.ZkmControlFieldTransformer;
 import dev.nhcm.transforms.ZkmDeepFixpointTransformer;
+import dev.nhcm.transforms.ZkmDesInitializerPruneTransformer;
 import dev.nhcm.transforms.ZkmEnhancedIndyTransformer;
 import dev.nhcm.transforms.ZkmExceptionTrapCleanupTransformer;
 import dev.nhcm.transforms.ZkmFlowTransformer;
 import dev.nhcm.transforms.ZkmKnownArrayInlineTransformer;
 import dev.nhcm.transforms.ZkmInlineFixpointTransformer;
 import dev.nhcm.transforms.ZkmLongMpcTransformer;
+import dev.nhcm.transforms.ZkmMpcHelperPruneTransformer;
 import dev.nhcm.transforms.ZkmMetadataRepairTransformer;
 import dev.nhcm.transforms.ZkmNumberTransformer;
 import dev.nhcm.transforms.ZkmStaticTailPruneTransformer;
@@ -39,7 +41,7 @@ import java.util.List;
 
 public class DeZKM
 {
-    public static final String VERSION = "0.6.1";
+    public static final String VERSION = "0.7.0";
 
     public static void main(String[] args)
     {
@@ -198,8 +200,13 @@ public class DeZKM
                         options.decryptNumbers,
                         options.cleanFlow,
                         options.analyzeInvokeDynamic))
+                .add(options.closedWorld ? new StaticFieldInlinerTransformer(true) : null)
+                .add(options.closedWorld ? new ZkmDesInitializerPruneTransformer() : null)
+                .add(options.closedWorld ? new DeadZkmArtifactTransformer() : null)
+                .add(options.closedWorld ? new PeepholeCleanupTransformer() : null)
                 .add(new ZkmMetadataRepairTransformer())
-                .add(new FinalValidationTransformer());
+                .add(new FinalValidationTransformer())
+                .add(options.closedWorld ? new ZkmMpcHelperPruneTransformer() : null);
     }
 
     private static void validatePaths(Path input, Path output) throws IOException {
@@ -264,6 +271,7 @@ public class DeZKM
                 + ", decryptStrings=" + options.decryptStrings
                 + ", decryptNumbers=" + options.decryptNumbers
                 + ", analyzeInvokeDynamic=" + options.analyzeInvokeDynamic
+                + ", closedWorld=" + options.closedWorld
                 + ", verbose=" + options.verbose
                 + ", debug=" + options.debug
                 + ", quiet=" + options.quiet
@@ -288,6 +296,7 @@ public class DeZKM
                 case "--no-strings" -> options.decryptStrings = false;
                 case "--no-numbers" -> options.decryptNumbers = false;
                 case "--no-indy" -> options.analyzeInvokeDynamic = false;
+                case "--closed-world" -> options.closedWorld = true;
                 case "--verbose" -> options.verbose = true;
                 case "--debug" -> {
                     options.debug = true;
@@ -365,11 +374,12 @@ public class DeZKM
         System.out.println("  java -jar DeZKM-" + VERSION + ".jar <input.jar> [output.jar] [options]");
         System.out.println();
         System.out.println(ConsoleStyle.strong("Core options:"));
-        System.out.println("  --no-execute          Disable isolated JVM evaluation for MPC and static arrays");
+        System.out.println("  --no-execute          Keep static passes enabled and disable JVM evaluation");
         System.out.println("  --no-flow             Skip ZKM flow cleanup");
         System.out.println("  --no-strings          Skip string decryption");
         System.out.println("  --no-numbers          Skip primitive/number decryption");
         System.out.println("  --no-indy             Skip ZKM invokedynamic reference decryption");
+        System.out.println("  --closed-world       Prune generated helpers and analyze public ZKM sentinels within the input archive");
         System.out.println();
         System.out.println(ConsoleStyle.strong("Safety and diagnostics:"));
         System.out.println("  --exclude <rule>      Skip matching classes/methods/fields; repeatable");

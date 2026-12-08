@@ -71,6 +71,8 @@ public final class ZkmFlowTransformer implements Transformer, Opcodes {
                         + foldLongZeroGuards(method, stable.longs);
                 ValueResolver.invalidateAnalysis(method);
                 methodChanges += foldResolvedBranches(context, method);
+                methodChanges += foldBranchesFromFrames(context, jarClass.node().name, method);
+                methodChanges += threadJumps(method);
                 if (methodChanges > 0) {
                     java.util.List<BytecodeValidator.Issue> issues =
                             BytecodeValidator.validateMethod(jarClass.node(), method);
@@ -95,6 +97,95 @@ public final class ZkmFlowTransformer implements Transformer, Opcodes {
             context.note("ZKM flow: folded " + changes + " proven guard branches across "
                     + touchedMethods + " methods; validation rolled back "
                     + rolledBackMethods + " methods.");
+        }
+        return changes;
+    }
+
+    private static int threadJumps(MethodNode method) {
+        int changes = 0;
+        for (AbstractInsnNode instruction : method.instructions) {
+            if (instruction instanceof JumpInsnNode jump && jump.getOpcode() != JSR) {
+                LabelNode target = finalJumpTarget(jump.label);
+                if (target != jump.label) {
+                    jump.label = target;
+                    changes++;
+                }
+            } else if (instruction instanceof TableSwitchInsnNode table) {
+                changes += threadSwitch(table.labels, table.dflt, target -> table.dflt = target);
+            } else if (instruction instanceof LookupSwitchInsnNode lookup) {
+                changes += threadSwitch(lookup.labels, lookup.dflt, target -> lookup.dflt = target);
+            }
+        }
+        return changes;
+    }
+
+    private static int threadSwitch(java.util.List<LabelNode> labels, LabelNode fallback,
+                                    java.util.function.Consumer<LabelNode> updateFallback) {
+        int changes = 0;
+        LabelNode target = finalJumpTarget(fallback);
+        if (target != fallback) {
+            updateFallback.accept(target);
+            changes++;
+        }
+        for (int i = 0; i < labels.size(); i++) {
+            LabelNode label = labels.get(i);
+            target = finalJumpTarget(label);
+            if (target != label) {
+                labels.set(i, target);
+                changes++;
+            }
+        }
+        return changes;
+    }
+
+    private static LabelNode finalJumpTarget(LabelNode initial) {
+        LabelNode target = initial;
+        Set<LabelNode> visited = new HashSet<>();
+        while (visited.add(target)) {
+            if (AsmHelper.nextReal(target) instanceof JumpInsnNode jump && jump.getOpcode() == GOTO) {
+                target = jump.label;
+            } else {
+                return target;
+            }
+        }
+        return initial;
+    }
+
+    private static int foldBranchesFromFrames(TransformContext context, String owner, MethodNode method) {
+        if (method.instructions.size() == 0) {
+            return 0;
+        }
+        var frames = ValueResolver.analyzeStack(context, owner, method, Map.of(), context.controlFields());
+        int changes = 0;
+        for (AbstractInsnNode instruction : method.instructions.toArray()) {
+            var frame = frames.get(instruction);
+            LabelNode target;
+            int operands;
+            if (instruction instanceof JumpInsnNode branch) {
+                Boolean taken = ValueResolver.branchTaken(branch.getOpcode(), frame);
+                if (taken == null) {
+                    continue;
+                }
+                target = taken ? branch.label : null;
+                operands = ValueResolver.branchOperands(branch.getOpcode());
+            } else if (instruction instanceof TableSwitchInsnNode table
+                    && ValueResolver.numericStackValue(frame, 0) instanceof Integer key) {
+                target = key >= table.min && key <= table.max ? table.labels.get(key - table.min) : table.dflt;
+                operands = 1;
+            } else if (instruction instanceof LookupSwitchInsnNode lookup
+                    && ValueResolver.numericStackValue(frame, 0) instanceof Integer key) {
+                int index = lookup.keys.indexOf(key);
+                target = index >= 0 ? lookup.labels.get(index) : lookup.dflt;
+                operands = 1;
+            } else {
+                continue;
+            }
+            InsnNode discard = new InsnNode(operands == 2 ? POP2 : POP);
+            method.instructions.set(instruction, discard);
+            if (target != null) {
+                method.instructions.insert(discard, new JumpInsnNode(GOTO, target));
+            }
+            changes++;
         }
         return changes;
     }

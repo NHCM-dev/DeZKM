@@ -77,10 +77,10 @@ public final class PeepholeCleanupTransformer implements Transformer, Opcodes {
             }
 
             if (insn instanceof VarInsnNode store
-                    && isPrimitiveStore(store.getOpcode())
+                    && isLocalStore(store.getOpcode())
                     && !usedLocals.contains(store.var)) {
                 AbstractInsnNode value = AsmHelper.previousReal(store);
-                int slots = AsmHelper.constantSlotSize(value);
+                int slots = pureConstantSlots(value);
                 int expectedSlots = store.getOpcode() == LSTORE || store.getOpcode() == DSTORE ? 2 : 1;
                 if (value != null && value.getNext() == store && slots == expectedSlots) {
                     method.instructions.remove(store);
@@ -99,7 +99,7 @@ public final class PeepholeCleanupTransformer implements Transformer, Opcodes {
                     continue;
                 }
                 AbstractInsnNode value = AsmHelper.previousReal(insn);
-                int slots = AsmHelper.constantSlotSize(value);
+                int slots = pureConstantSlots(value);
                 if (value != null && value.getNext() == insn
                         && (slots == (opcode == POP ? 1 : 2)
                         || isLoadWithSlots(value, opcode == POP ? 1 : 2))) {
@@ -137,36 +137,44 @@ public final class PeepholeCleanupTransformer implements Transformer, Opcodes {
             return false;
         }
 
-        ConversionShape conversion = conversionShape(end.getOpcode());
-        if (conversion != null && conversion.outputSlots == outputSlots) {
-            AbstractInsnNode source = AsmHelper.previousReal(end);
-            if (source != null
-                    && source.getNext() == end
-                    && isSimpleLeaf(source, conversion.inputSlots)) {
-                AsmHelper.removeInclusive(method.instructions, source, pop);
-                return true;
-            }
-        }
-
-        BinaryShape binary = binaryShape(end.getOpcode());
-        if (binary != null && binary.outputSlots == outputSlots) {
-            AbstractInsnNode right = AsmHelper.previousReal(end);
-            AbstractInsnNode left = AsmHelper.previousReal(right);
-            if (left != null
-                    && right != null
-                    && left.getNext() == right
-                    && right.getNext() == end
-                    && isSimpleLeaf(left, binary.leftSlots)
-                    && isSimpleLeaf(right, binary.rightSlots)) {
-                AsmHelper.removeInclusive(method.instructions, left, pop);
-                return true;
-            }
+        AbstractInsnNode start = pureExpressionStart(end, outputSlots, 0);
+        if (start != null) {
+            AsmHelper.removeInclusive(method.instructions, start, pop);
+            return true;
         }
         return false;
     }
 
-    private static boolean isSimpleLeaf(AbstractInsnNode insn, int slots) {
-        return AsmHelper.constantSlotSize(insn) == slots || isLoadWithSlots(insn, slots);
+    private static AbstractInsnNode pureExpressionStart(AbstractInsnNode end, int slots, int depth) {
+        if (end == null || depth >= 12) {
+            return null;
+        }
+        int opcode = end.getOpcode();
+        if (pureConstantSlots(end) == slots || isLoadWithSlots(end, slots)
+                || (slots == 1 && (opcode == ACONST_NULL || opcode == DUP))
+                || (slots == 2 && opcode == DUP2)) {
+            return end;
+        }
+        ConversionShape conversion = conversionShape(opcode);
+        if (conversion != null && conversion.outputSlots == slots) {
+            return pureExpressionStart(end.getPrevious(), conversion.inputSlots, depth + 1);
+        }
+        BinaryShape binary = binaryShape(opcode);
+        if (binary != null && binary.outputSlots == slots) {
+            AbstractInsnNode right = pureExpressionStart(end.getPrevious(), binary.rightSlots, depth + 1);
+            if (right != null) {
+                return pureExpressionStart(right.getPrevious(), binary.leftSlots, depth + 1);
+            }
+        }
+        return null;
+    }
+
+    private static int pureConstantSlots(AbstractInsnNode instruction) {
+        if (instruction instanceof org.objectweb.asm.tree.LdcInsnNode ldc
+                && !(ldc.cst instanceof Number || ldc.cst instanceof String)) {
+            return 0;
+        }
+        return AsmHelper.constantSlotSize(instruction);
     }
 
     private static ConversionShape conversionShape(int opcode) {
@@ -204,7 +212,8 @@ public final class PeepholeCleanupTransformer implements Transformer, Opcodes {
     private static Set<Integer> usedLocals(MethodNode method) {
         Set<Integer> result = new HashSet<>();
         for (AbstractInsnNode insn : method.instructions.toArray()) {
-            if (insn instanceof VarInsnNode variable && isPrimitiveLoad(variable.getOpcode())) {
+            if (insn instanceof VarInsnNode variable && (isPrimitiveLoad(variable.getOpcode())
+                    || variable.getOpcode() == ALOAD || variable.getOpcode() == RET)) {
                 result.add(variable.var);
             } else if (insn instanceof IincInsnNode iinc) {
                 result.add(iinc.var);
@@ -257,8 +266,8 @@ public final class PeepholeCleanupTransformer implements Transformer, Opcodes {
         return opcode == ILOAD || opcode == LLOAD || opcode == FLOAD || opcode == DLOAD;
     }
 
-    private static boolean isPrimitiveStore(int opcode) {
-        return opcode == ISTORE || opcode == LSTORE || opcode == FSTORE || opcode == DSTORE;
+    private static boolean isLocalStore(int opcode) {
+        return opcode == ISTORE || opcode == LSTORE || opcode == FSTORE || opcode == DSTORE || opcode == ASTORE;
     }
 
     private static boolean foldSingleIntCondition(MethodNode method, JumpInsnNode jump) {
@@ -336,10 +345,11 @@ public final class PeepholeCleanupTransformer implements Transformer, Opcodes {
     }
 
     private static boolean isNextLabel(AbstractInsnNode insn, LabelNode target) {
-        AbstractInsnNode next = insn.getNext();
-        while (next instanceof LineNumberNode || next instanceof FrameNode) {
-            next = next.getNext();
+        for (AbstractInsnNode next = insn.getNext(); next != null && next.getOpcode() < 0; next = next.getNext()) {
+            if (next == target) {
+                return true;
+            }
         }
-        return next == target;
+        return false;
     }
 }

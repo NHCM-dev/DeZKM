@@ -12,6 +12,7 @@ public final class Options {
     public boolean decryptStrings = true;
     public boolean decryptNumbers = true;
     public boolean analyzeInvokeDynamic = true;
+    public boolean closedWorld = false;
     public boolean verbose = false;
     public boolean debug = false;
     public boolean quiet = false;

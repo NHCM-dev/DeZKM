@@ -1,5 +1,6 @@
 package dev.nhcm.transforms;
 
+import dev.nhcm.analysis.PackedKeyAnalysis;
 import dev.nhcm.core.JarClass;
 import dev.nhcm.core.TransformContext;
 import dev.nhcm.core.Transformer;
@@ -18,6 +19,8 @@ import org.objectweb.asm.tree.InvokeDynamicInsnNode;
 import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
+import org.objectweb.asm.tree.analysis.BasicValue;
+import org.objectweb.asm.tree.analysis.Frame;
 
 import java.util.HashMap;
 import java.util.List;
@@ -42,8 +45,8 @@ public final class ZkmEnhancedIndyTransformer implements Transformer, Opcodes {
     public int transform(TransformContext context) {
         Map<BootstrapKey, Optional<Decryptor>> cache = new HashMap<>();
         Map<MethodKey, Optional<Decryptor>> directCache = new HashMap<>();
+        Map<MethodNode, Map<Integer, Number>> packedArguments = null;
         Counters counters = new Counters();
-        ValueResolver.clearAnalysisCache();
 
         for (JarClass jarClass : context.classes()) {
             if (context.isClassExcluded(jarClass)) {
@@ -53,9 +56,14 @@ public final class ZkmEnhancedIndyTransformer implements Transformer, Opcodes {
                 if (context.isMethodExcluded(jarClass.node(), method)) {
                     continue;
                 }
+                Map<AbstractInsnNode, Frame<BasicValue>> frames = null;
+                Map<AbstractInsnNode, Frame<BasicValue>> packedFrames = null;
                 for (AbstractInsnNode insn : method.instructions.toArray()) {
                     if (!(insn instanceof InvokeDynamicInsnNode indy)
                             || !isEnhancedDescriptor(indy.desc)
+                            || !isEnabled(context, indy.desc)
+                            || indy.bsm.getTag() != H_INVOKESTATIC
+                            || indy.bsmArgs.length != 0
                             || !indy.bsm.getDesc().equals(BOOTSTRAP_DESC)) {
                         continue;
                     }
@@ -67,7 +75,29 @@ public final class ZkmEnhancedIndyTransformer implements Transformer, Opcodes {
                         continue;
                     }
                     Decryptor decryptor = resolved.get();
-                    Arguments arguments = resolveArguments(context, method, indy);
+                    if (!Type.getReturnType(indy.desc).equals(decryptor.returnType)) {
+                        counters.noDecryptor++;
+                        continue;
+                    }
+                    if (frames == null) {
+                        frames = ValueResolver.analyzeNumericStack(context, jarClass.node().name, method);
+                    }
+                    Arguments arguments = resolveArguments(frames.get(indy));
+                    boolean fromPackedArguments = false;
+                    if (arguments == null) {
+                        if (packedArguments == null) {
+                            packedArguments = PackedKeyAnalysis.analyze(context);
+                        }
+                        Map<Integer, Number> seeds = packedArguments.get(method);
+                        if (seeds != null) {
+                            if (packedFrames == null) {
+                                packedFrames = ValueResolver.analyzeNumericStackOnProvenPaths(
+                                        context, jarClass.node().name, method, seeds);
+                            }
+                            arguments = resolveArguments(packedFrames.get(indy));
+                            fromPackedArguments = arguments != null;
+                        }
+                    }
                     if (arguments == null) {
                         counters.dynamicArguments++;
                         continue;
@@ -93,9 +123,11 @@ public final class ZkmEnhancedIndyTransformer implements Transformer, Opcodes {
                                     + " mask=" + decryptor.indexMask + " salt=" + decryptor.indexSalt);
                             continue;
                         }
-                        replaceIndy(method, indy, decryptor.returnType, value);
-                        ValueResolver.invalidateAnalysis(method);
+                        replaceCall(method, indy, value);
                         counters.replaced++;
+                        if (fromPackedArguments) {
+                            counters.packedReplaced++;
+                        }
                         if (decryptor.returnType.getSort() == Type.OBJECT) {
                             counters.stringReplaced++;
                         } else {
@@ -111,7 +143,8 @@ public final class ZkmEnhancedIndyTransformer implements Transformer, Opcodes {
                 for (AbstractInsnNode insn : method.instructions.toArray()) {
                     if (!(insn instanceof MethodInsnNode call)
                             || call.getOpcode() != INVOKESTATIC
-                            || !isEnhancedDescriptor(call.desc)) {
+                            || !isEnhancedDescriptor(call.desc)
+                            || !isEnabled(context, call.desc)) {
                         continue;
                     }
                     MethodKey key = new MethodKey(call.owner, call.name, call.desc);
@@ -122,15 +155,14 @@ public final class ZkmEnhancedIndyTransformer implements Transformer, Opcodes {
                     }
                     counters.directSites++;
                     Decryptor decryptor = resolved.get();
-                    ValueResolver.Arguments resolvedArguments = ValueResolver.collectArguments(
-                            context, method, call, Type.getArgumentTypes(call.desc));
-                    if (resolvedArguments == null
-                            || !(resolvedArguments.values()[0] instanceof Number indexValue)
-                            || !(resolvedArguments.values()[1] instanceof Number keyValue)) {
+                    if (frames == null) {
+                        frames = ValueResolver.analyzeNumericStack(context, jarClass.node().name, method);
+                    }
+                    Arguments arguments = resolveArguments(frames.get(call));
+                    if (arguments == null) {
                         counters.directDynamicArguments++;
                         continue;
                     }
-                    Arguments arguments = new Arguments(indexValue.intValue(), keyValue.longValue());
                     int index = arguments.encodedIndex
                             ^ (int) (arguments.key & decryptor.indexMask)
                             ^ decryptor.indexSalt;
@@ -152,7 +184,6 @@ public final class ZkmEnhancedIndyTransformer implements Transformer, Opcodes {
                             continue;
                         }
                         replaceCall(method, call, value);
-                        ValueResolver.invalidateAnalysis(method);
                         counters.directReplaced++;
                         if (decryptor.returnType.getSort() == Type.OBJECT) {
                             counters.directStringReplaced++;
@@ -173,6 +204,7 @@ public final class ZkmEnhancedIndyTransformer implements Transformer, Opcodes {
             context.note("ZKM enhanced constants: indy " + counters.replaced + "/" + counters.sites
                     + " sites (strings=" + counters.stringReplaced
                     + ", primitives=" + counters.primitiveReplaced
+                    + ", split-MPC-key=" + counters.packedReplaced
                     + ", dynamic-key=" + counters.dynamicArguments
                     + ", no-decrypter=" + counters.noDecryptor
                     + ", missing-pool=" + counters.missingPools
@@ -199,7 +231,7 @@ public final class ZkmEnhancedIndyTransformer implements Transformer, Opcodes {
         }
         ClassNode owner = ownerOptional.get();
         MethodNode bootstrap = findMethod(owner, bootstrapHandle.getName(), bootstrapHandle.getDesc());
-        if (bootstrap == null) {
+        if (bootstrap == null || context.isMethodExcluded(owner, bootstrap)) {
             return Optional.empty();
         }
 
@@ -220,7 +252,7 @@ public final class ZkmEnhancedIndyTransformer implements Transformer, Opcodes {
         }
 
         MethodNode adapter = findMethod(owner, adapterHandle.getName(), adapterHandle.getDesc());
-        if (adapter == null) {
+        if (adapter == null || context.isMethodExcluded(owner, adapter)) {
             return Optional.empty();
         }
         MethodNode decryptMethod = null;
@@ -237,7 +269,8 @@ public final class ZkmEnhancedIndyTransformer implements Transformer, Opcodes {
                     && args[1].getSort() == Type.LONG
                     && isSupportedReturn(result)) {
                 MethodNode candidate = findMethod(owner, call.name, call.desc);
-                if (candidate != null && containsDesMode(candidate, result.getSort() == Type.OBJECT
+                if (candidate != null && !context.isMethodExcluded(owner, candidate)
+                        && containsDesMode(candidate, result.getSort() == Type.OBJECT
                         ? "DES/CBC/PKCS5Padding"
                         : "DES/CBC/NoPadding")) {
                     decryptMethod = candidate;
@@ -252,11 +285,28 @@ public final class ZkmEnhancedIndyTransformer implements Transformer, Opcodes {
         Type returnType = Type.getReturnType(decryptMethod.desc);
         IndexFormula formula = readIndexFormula(decryptMethod);
         PoolField pool = findPoolField(owner.name, decryptMethod, returnType);
-        if (formula == null || pool == null) {
+        if (formula == null || pool == null || context.isFieldExcluded(pool.owner, pool.name, pool.desc)) {
             return Optional.empty();
         }
         context.markZkmArtifactMethod(owner.name, decryptMethod);
+        if (isGeneratedLinker(adapter)) {
+            context.markGeneratedDesOwner(owner.name);
+            context.markGeneratedHelper(owner.name, bootstrap);
+            context.markGeneratedHelper(owner.name, adapter);
+            context.markGeneratedHelper(owner.name, decryptMethod);
+        }
         return Optional.of(new Decryptor(returnType, pool, formula.mask, formula.salt));
+    }
+
+    private static boolean isGeneratedLinker(MethodNode adapter) {
+        for (AbstractInsnNode insn : adapter.instructions) {
+            if (insn instanceof MethodInsnNode call && call.getOpcode() == INVOKEVIRTUAL
+                    && call.owner.equals("java/lang/invoke/MutableCallSite")
+                    && call.name.equals("setTarget") && call.desc.equals("(Ljava/lang/invoke/MethodHandle;)V")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static Optional<Decryptor> resolveDirectDecryptor(TransformContext context, MethodInsnNode call) {
@@ -265,7 +315,8 @@ public final class ZkmEnhancedIndyTransformer implements Transformer, Opcodes {
             return Optional.empty();
         }
         MethodNode decryptMethod = findMethod(ownerOptional.get(), call.name, call.desc);
-        if (decryptMethod == null || (decryptMethod.access & ACC_STATIC) == 0) {
+        if (decryptMethod == null || (decryptMethod.access & ACC_STATIC) == 0
+                || context.isMethodExcluded(ownerOptional.get(), decryptMethod)) {
             return Optional.empty();
         }
         Type returnType = Type.getReturnType(decryptMethod.desc);
@@ -277,7 +328,7 @@ public final class ZkmEnhancedIndyTransformer implements Transformer, Opcodes {
         }
         IndexFormula formula = readIndexFormula(decryptMethod);
         PoolField pool = findPoolField(call.owner, decryptMethod, returnType);
-        if (formula == null || pool == null) {
+        if (formula == null || pool == null || context.isFieldExcluded(pool.owner, pool.name, pool.desc)) {
             return Optional.empty();
         }
         context.markZkmArtifactMethod(call.owner, decryptMethod);
@@ -343,20 +394,18 @@ public final class ZkmEnhancedIndyTransformer implements Transformer, Opcodes {
         return false;
     }
 
-    private static Arguments resolveArguments(TransformContext context,
-                                              MethodNode method,
-                                              InvokeDynamicInsnNode indy) {
-        AbstractInsnNode keyEnd = AsmHelper.previousReal(indy);
-        ValueResolver.Producer key = ValueResolver.readProducer(context, method, keyEnd, Type.LONG_TYPE, 0);
-        if (key == null || !key.known() || !(key.value() instanceof Number keyValue)) {
-            return null;
+    private static boolean isEnabled(TransformContext context, String descriptor) {
+        return Type.getReturnType(descriptor).getSort() == Type.OBJECT
+                ? context.options().decryptStrings : context.options().decryptNumbers;
+    }
+
+    private static Arguments resolveArguments(Frame<BasicValue> frame) {
+        Number index = ValueResolver.numericStackValue(frame, 1);
+        Number key = ValueResolver.numericStackValue(frame, 0);
+        if (index instanceof Integer && key instanceof Long) {
+            return new Arguments(index.intValue(), key.longValue());
         }
-        AbstractInsnNode indexEnd = AsmHelper.previousReal(key.firstInsn());
-        ValueResolver.Producer index = ValueResolver.readProducer(context, method, indexEnd, Type.INT_TYPE, 0);
-        if (index == null || !index.known() || !(index.value() instanceof Number indexValue)) {
-            return null;
-        }
-        return new Arguments(indexValue.intValue(), keyValue.longValue());
+        return null;
     }
 
     private static Object decrypt(Decryptor decryptor, Object pool, int index, long key) throws Exception {
@@ -396,16 +445,7 @@ public final class ZkmEnhancedIndyTransformer implements Transformer, Opcodes {
         return -1;
     }
 
-    private static void replaceIndy(MethodNode method, InvokeDynamicInsnNode indy, Type returnType, Object value) {
-        InsnList replacement = new InsnList();
-        replacement.add(new InsnNode(POP2));
-        replacement.add(new InsnNode(POP));
-        replacement.add(AsmHelper.pushConstant(value));
-        method.instructions.insertBefore(indy, replacement);
-        method.instructions.remove(indy);
-    }
-
-    private static void replaceCall(MethodNode method, MethodInsnNode call, Object value) {
+    private static void replaceCall(MethodNode method, AbstractInsnNode call, Object value) {
         InsnList replacement = new InsnList();
         replacement.add(new InsnNode(POP2));
         replacement.add(new InsnNode(POP));
@@ -474,6 +514,7 @@ public final class ZkmEnhancedIndyTransformer implements Transformer, Opcodes {
         int replaced;
         int stringReplaced;
         int primitiveReplaced;
+        int packedReplaced;
         int dynamicArguments;
         int noDecryptor;
         int missingPools;
